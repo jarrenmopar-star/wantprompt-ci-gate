@@ -4,7 +4,8 @@ const fs = require('fs'), os = require('os'), path = require('path'), crypto = r
   { execFileSync } = require('child_process');
 const { runGate, verifyAttestation, attestationDigest, parseArgs, main, validateBaseline, loadBaselineFile,
   escapeCommandData, escapeCommandProperty, annotationPath, gateAnnotations, verifyAnnotations,
-  gateSummary, verifySummary, mdCell, VERSION, expandGlobs } = require('./gate.js');
+  gateSummary, verifySummary, mdCell, VERSION, expandGlobs,
+  validateConfig, loadConfigFile, matchPathPattern, effectiveThresholds } = require('./gate.js');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wp-gate-'));
 let pass = 0, fail = 0;
 function t(name, cond) { cond ? pass++ : fail++; console.log((cond ? 'ok   ' : 'FAIL ') + name); }
@@ -408,7 +409,7 @@ try {
       s.version === '2.1.0' && s.runs.length === 1 &&
       s.runs[0].tool.driver.name === 'WantPrompt CI Gate' &&
       s.runs[0].tool.driver.informationUri === 'https://wantprompt.com' &&
-      s.runs[0].tool.driver.version === '1.6.0' &&
+      s.runs[0].tool.driver.version === VERSION &&
       ids.length === 7 && expected.every(function (id) { return ids.indexOf(id) !== -1; }) &&
       s.runs[0].automationDetails === undefined &&  // uploader names category; in-file id would override it
       s.runs[0].columnKind === 'utf16CodeUnits' &&
@@ -521,7 +522,7 @@ try {
       deterministic;
   })());
 
-  t('sarif: ratchet grandfathered warning only, regression located, loosening omitted+counted, improved clean', (() => {
+  t('sarif: ratchet grandfathered warning only, regression located, loosening located per file, improved clean', (() => {
     const base = runGate([sg, se]).attestation;
     const unchanged = gateSarif(runGate([sg, se], { baseline: base }), 'gate', dir);
     const unchangedOk = unchanged.runs[0].results.length === 1 &&
@@ -542,8 +543,12 @@ try {
     fs.writeFileSync(sg, goodText);
 
     const loosened = gateSarif(runGate([sg, se], { baseline: base, minScore: 10 }), 'gate', dir);
-    const loosenOk = !loosened.runs[0].results.some(function (r) { return !r.locations; }) &&
-      loosened.runs[0].properties && loosened.runs[0].properties.omittedUnlocatedResults >= 1 &&
+    // v1.7.0: loosening is judged per file on effective thresholds, so the
+    // regression is located on each loosened file instead of omitted.
+    const loosenOk = loosened.runs[0].results.filter(function (r) {
+        return r.ruleId === 'wantprompt/regression' && r.locations &&
+          /min-score loosened/.test(r.message.text);
+      }).length === 2 &&
       loosened.runs[0].results.some(function (r) {
         return r.ruleId === 'wantprompt/grandfathered-failure';
       });
@@ -1239,6 +1244,179 @@ try {
     !!expandGlobs(['*.md'], d, { maxEntries: 2 }).error);
   t('glob: **/** neither blows up nor duplicates',
     expandGlobs(['prompts/**/**/*.md'], d).files.length === 2);
+})();
+
+// --- v1.7.0 policy config (wantprompt-gate.json) ---
+(function () {
+  var d = fs.mkdtempSync(path.join(os.tmpdir(), 'wp-config-'));
+  var prev = process.cwd();
+  fs.mkdirSync(path.join(d, 'prompts', 'system'), { recursive: true });
+  fs.mkdirSync(path.join(d, 'prompts', 'drafts'), { recursive: true });
+  fs.mkdirSync(path.join(d, 'examples'), { recursive: true });
+  var midText = 'You are a support assistant. Reply in markdown bullets. Never invent prices.'; // lint 80
+  fs.writeFileSync(path.join(d, 'prompts', 'system', 'core.md'), midText);
+  fs.writeFileSync(path.join(d, 'prompts', 'drafts', 'wip.md'), 'Answer helpfully.');
+  fs.writeFileSync(path.join(d, 'examples', 'demo.md'), midText);
+  function writeConfig(obj) {
+    fs.writeFileSync(path.join(d, 'wantprompt-gate.json'),
+      typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2));
+  }
+  process.chdir(d);
+  try {
+    // pattern matcher
+    t('config: ** matches zero and many segments',
+      matchPathPattern('prompts/**/*.md', 'prompts/a.md') &&
+      matchPathPattern('prompts/**/*.md', 'prompts/x/y/a.md') &&
+      !matchPathPattern('prompts/**/*.md', 'examples/a.md'));
+    t('config: literal pattern matches directory prefix',
+      matchPathPattern('prompts/drafts', 'prompts/drafts/wip.md') &&
+      !matchPathPattern('prompts/drafts', 'prompts/drafts2/wip.md'));
+    t('config: * stays in segment, dot rule kept',
+      matchPathPattern('examples/*.md', 'examples/demo.md') &&
+      !matchPathPattern('examples/*.md', 'examples/sub/demo.md') &&
+      !matchPathPattern('examples/*.md', 'examples/.demo.md'));
+
+    // strict validation
+    t('config: unknown key rejected', validateConfig({ nope: 1 }).join(' ').includes('unknown key'));
+    t('config: bad version rejected', validateConfig({ version: 2 }).length === 1);
+    t('config: out-of-range threshold rejected',
+      validateConfig({ min_score: 101 }).length === 1 && validateConfig({ max_injection: 1.5 }).length === 1);
+    t('config: absolute and .. patterns rejected',
+      validateConfig({ files: ['/etc/passwd'] }).length === 1 &&
+      validateConfig({ exclude: ['../x.md'] }).length === 1);
+    t('config: override must set a threshold, no dup patterns, no unknown keys',
+      validateConfig({ overrides: [{ pattern: 'a/**' }] }).length === 1 &&
+      validateConfig({ overrides: [{ pattern: 'a/**', min_score: 1 }, { pattern: 'a/**', min_score: 2 }] })
+        .join(' ').includes('duplicate') &&
+      validateConfig({ overrides: [{ pattern: 'a/**', min_score: 1, extra: 2 }] })
+        .join(' ').includes('unknown key'));
+    t('config: valid full config passes validation', validateConfig({
+      version: 1, files: ['prompts/**/*.md'], min_score: 70, max_injection: 20,
+      exclude: ['prompts/drafts/**'],
+      overrides: [{ pattern: 'prompts/system/**', min_score: 90 }],
+    }).length === 0);
+
+    // precedence: CLI explicit > override > config global > default
+    var ov = [{ pattern: 'prompts/system/**', min_score: 90 }];
+    t('config: override beats global, CLI beats override',
+      effectiveThresholds('prompts/system/core.md', { minScore: 70, overrides: ov }).min_score === 90 &&
+      effectiveThresholds('prompts/system/core.md', { minScore: 70, overrides: ov, cliMinScore: 60 }).min_score === 60 &&
+      effectiveThresholds('examples/demo.md', { minScore: 70, overrides: ov }).min_score === 70);
+    t('config: last matching override wins per dimension',
+      effectiveThresholds('prompts/system/core.md', { overrides: [
+        { pattern: 'prompts/**', min_score: 90, max_injection: 10 },
+        { pattern: 'prompts/system/**', min_score: 75 },
+      ] }).min_score === 75 &&
+      effectiveThresholds('prompts/system/core.md', { overrides: [
+        { pattern: 'prompts/**', min_score: 90, max_injection: 10 },
+        { pattern: 'prompts/system/**', min_score: 75 },
+      ] }).max_injection === 10);
+
+    // auto-discovery: files + exclude + override from config alone
+    writeConfig({
+      version: 1, files: ['prompts/**/*.md', 'examples/*.md'],
+      exclude: ['prompts/drafts/**'],
+      overrides: [{ pattern: 'prompts/system/**', min_score: 90 }],
+    });
+    t('config: auto-discovered, override fails strict file (lint 80 < 90), draft excluded', (() => {
+      var code = main(['--attest', 'att.json']);
+      var att = JSON.parse(fs.readFileSync('att.json', 'utf8'));
+      return code === 1 && att.files.length === 2 &&
+        att.config.path === 'wantprompt-gate.json' &&
+        /^[0-9a-f]{64}$/.test(att.config.sha256) &&
+        att.config.excluded.join(',') === 'prompts/drafts/wip.md' &&
+        att.files[0].thresholds.min_score === 90 && att.files[0].verdict === 'fail' &&
+        att.files[1].thresholds.min_score === 60 && att.files[1].verdict === 'pass' &&
+        att.digest === attestationDigest(att);
+    })());
+    t('config: verify needs no config file (per-file thresholds attested)', (() => {
+      fs.renameSync('wantprompt-gate.json', 'saved-config.json');
+      var code = main(['--verify', 'att.json']);
+      fs.renameSync('saved-config.json', 'wantprompt-gate.json');
+      return code === 0;
+    })());
+    t('config: explicit CLI flag beats override', main(['--min-score', '60']) === 0);
+    t('config: positional files win over config files',
+      main(['examples/demo.md']) === 0);
+    t('config: --no-config ignores auto-discovery (defaults, no files = usage)',
+      main(['--no-config']) === 2 && main(['--no-config', 'prompts/system/core.md']) === 0);
+    t('config: --config with --verify and --config+--no-config are usage errors',
+      !!parseArgs(['--config', 'c.json', '--verify', 'a.json']).error &&
+      !!parseArgs(['--config', 'c.json', '--no-config', 'x.md']).error &&
+      !!parseArgs(['--config', 'a.json', '--config=b.json', 'x.md']).error);
+
+    // invalid config fails closed even with positional files
+    writeConfig('{ not json');
+    t('config: unparseable auto config = exit 2, positional files do not bypass',
+      main(['examples/demo.md']) === 2);
+    writeConfig({ min_score: 999 });
+    t('config: invalid auto config = exit 2', main([]) === 2);
+    t('config: explicit missing config = exit 2',
+      main(['--config', 'nope.json', 'examples/demo.md']) === 2);
+    t('config: loadConfigFile hashes raw bytes', (() => {
+      writeConfig({ version: 1 });
+      var loaded = loadConfigFile('wantprompt-gate.json');
+      return !loaded.error && loaded.sha256 ===
+        crypto.createHash('sha256').update(fs.readFileSync('wantprompt-gate.json')).digest('hex');
+    })());
+
+    // exclude-everything refuses to gate nothing
+    writeConfig({ files: ['examples/*.md'], exclude: ['examples/**'] });
+    t('config: excluding every candidate = exit 2', main([]) === 2);
+
+    // outputs cannot clobber the policy
+    writeConfig({ files: ['examples/*.md'] });
+    t('config: --attest onto config path refused, config intact', (() => {
+      var before = fs.readFileSync('wantprompt-gate.json', 'utf8');
+      return main(['--attest', './wantprompt-gate.json']) === 2 &&
+        fs.readFileSync('wantprompt-gate.json', 'utf8') === before;
+    })());
+    t('config: --sarif onto config path refused',
+      main(['--sarif', 'wantprompt-gate.json']) === 2);
+
+    // baseline ratchet judges loosening per file on effective thresholds
+    writeConfig({
+      files: ['prompts/system/core.md', 'examples/demo.md'],
+      overrides: [{ pattern: 'prompts/system/**', min_score: 90 }],
+    });
+    t('config: baseline records per-file thresholds, unchanged config ratchets pass',
+      main(['--update-baseline', 'base.json']) === 0 && main(['--baseline', 'base.json']) === 0);
+    writeConfig({
+      files: ['prompts/system/core.md', 'examples/demo.md'],
+      overrides: [{ pattern: 'prompts/system/**', min_score: 70 }],
+    });
+    t('config: loosening one override vs baseline regresses',
+      main(['--baseline', 'base.json']) === 1);
+    writeConfig({
+      files: ['prompts/system/core.md', 'examples/demo.md'], min_score: 10,
+      overrides: [{ pattern: 'prompts/system/**', min_score: 90 },
+                  { pattern: 'examples/**', min_score: 60 }],
+    });
+    t('config: loosening global while overrides hold every file is not a regression',
+      main(['--baseline', 'base.json']) === 0);
+
+    // tampered per-file thresholds in an attestation fail verification
+    writeConfig({ files: ['examples/*.md'], overrides: [{ pattern: 'examples/**', min_score: 90 }] });
+    main(['--attest', 'att2.json']);
+    t('config: verify catches malformed per-file thresholds', (() => {
+      var att = JSON.parse(fs.readFileSync('att2.json', 'utf8'));
+      att.files[0].thresholds = { min_score: 'high', max_injection: 29 };
+      att.digest = attestationDigest(att);
+      return verifyAttestation(att).problems.join(' ').includes('thresholds');
+    })());
+    t('config: summary names policy config + exclusions', (() => {
+      writeConfig({ files: ['prompts/**/*.md'], exclude: ['prompts/drafts/**'] });
+      var out = runGate(['prompts/system/core.md'], {
+        configAtt: { path: 'wantprompt-gate.json', sha256: 'a'.repeat(64),
+                     excluded: ['prompts/drafts/wip.md'] },
+      });
+      var s = gateSummary(out, 'gate');
+      return s.includes('Policy config') && s.includes('prompts/drafts/wip.md');
+    })());
+  } finally {
+    process.chdir(prev);
+    try { fs.rmSync(d, { recursive: true, force: true }); } catch (_e) {}
+  }
 })();
 
 // --- vendored checks parity (published Action has no ../mcp/tools-lib.js) ---

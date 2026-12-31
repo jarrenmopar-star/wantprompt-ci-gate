@@ -13,7 +13,7 @@ Every run can emit an **attestation JSON**: per-file raw-byte sha256, byte count
 Anyone can re-check a committed attestation against the files on disk — no trust in the original run required. Verify recomputes the digest, every raw-byte hash, and every score under the attested thresholds, and fails on any drift or tampering:
 
 ```bash
-node gate.js --verify attestation.json
+node ci-gate/gate.js --verify attestation.json
 echo $?   # 0 verified, 1 mismatch/tampered, 2 unreadable attestation
 ```
 
@@ -30,8 +30,8 @@ Files already failing are grandfathered and reported as warnings until fixed;
 fixed files are reported as improved, so you can re-baseline to lock gains in.
 
 ```bash
-node gate.js --update-baseline baseline.json prompts/*.md   # exits 0, writes baseline
-node gate.js --baseline baseline.json prompts/*.md          # exits 1 only on regression
+node ci-gate/gate.js --update-baseline baseline.json prompts/*.md   # exits 0, writes baseline
+node ci-gate/gate.js --baseline baseline.json prompts/*.md          # exits 1 only on regression
 ```
 
 The baseline must carry a valid attestation digest — a hand-edited baseline
@@ -47,7 +47,7 @@ the candidate prompt files that changed versus a base ref, complementing the
 baseline ratchet:
 
 ```bash
-node gate.js --attest attestation.json --changed-from origin/main prompts/*.md
+node ci-gate/gate.js --attest attestation.json --changed-from origin/main prompts/*.md
 echo $?   # 0 pass, 1 gate failed, 2 usage/git error
 ```
 
@@ -92,7 +92,7 @@ steps:
   - uses: actions/checkout@v4
     with:
       fetch-depth: 0
-  - uses: jarrenmopar-star/wantprompt-ci-gate@v1
+  - uses: jarrenmopar-star/wantprompt/ci-gate@main
     id: wp-gate
     with:
       files: "prompts/system.md prompts/support.md"
@@ -154,13 +154,40 @@ node ci-gate/gate.js --attest attestation.json 'prompts/**/*.md'
 Quote glob patterns on the CLI and in YAML so your shell does not expand them
 before gate.js sees them.
 
+## Policy config (wantprompt-gate.json)
+
+Commit one policy file instead of repeating flags in every workflow. `./wantprompt-gate.json` in the working directory is auto-discovered (disable with `--no-config`, or point elsewhere with `--config PATH`):
+
+```json
+{
+  "version": 1,
+  "files": ["prompts/**/*.md", "examples/*.md"],
+  "min_score": 70,
+  "max_injection": 20,
+  "exclude": ["prompts/drafts/**"],
+  "overrides": [
+    { "pattern": "prompts/system/**", "min_score": 90 },
+    { "pattern": "examples/**", "min_score": 50, "max_injection": 40 }
+  ]
+}
+```
+
+With that committed, CI is just the Action with no inputs (or `node ci-gate/gate.js` locally): candidate files, global thresholds, exclusions, and per-path overrides all come from the policy — system prompts strict, examples lenient, drafts out. Semantics:
+
+- Precedence per dimension: explicit CLI flag (`--min-score`/`--max-injection`, or the Action inputs when set) > last matching override > config global > built-in default (60/29). Positional files win over config `files`.
+- Override/exclude patterns use the same glob language as candidates (`**` whole-segment, `*`/`?`/`[...]` per segment); a literal pattern also matches everything under it as a directory (`"prompts/drafts"`). Overrides apply to absolute candidates inside the working directory by their relative form too.
+- The attestation records the config path, its raw-byte sha256, the excluded candidates, and the **effective thresholds on every file** — all digest-covered. `--verify` therefore needs no config file and recomputes each verdict under the thresholds that actually judged it; `--config` with `--verify` is a usage error.
+- The baseline ratchet judges threshold loosening **per file on effective thresholds**: loosening one override regresses even if the global never moved, and loosening the global while overrides hold every gated file is not a regression.
+- Strict and fail-closed: unknown keys, out-of-range thresholds, absolute or `..` patterns, duplicate override patterns, an override setting neither threshold, unparseable JSON, or excluding every candidate are all exit 2 naming the problem — a broken or typo'd policy never silently gates less. A present-but-invalid auto-discovered config fails even when positional files are given (`--no-config` is the escape hatch). Output paths (`--attest`, `--update-baseline`, `--sarif`) may not overwrite the config.
+- Config composes with `--changed-from`, `--baseline`, `--update-baseline`, `--attest`, `--sarif`, and `--json`. In the Action, the optional `config` input names a non-default path; empty auto-discovers `./wantprompt-gate.json` in the workspace root.
+
 ## GitHub Actions
 
 Gate prompts on every push:
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: jarrenmopar-star/wantprompt-ci-gate@v1
+- uses: jarrenmopar-star/wantprompt/ci-gate@main
   with:
     files: "prompts/system.md prompts/support.md"
     min-score: "60"
@@ -186,7 +213,7 @@ Or verify the attestation you committed:
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: jarrenmopar-star/wantprompt-ci-gate@v1
+- uses: jarrenmopar-star/wantprompt/ci-gate@main
   with:
     verify: "attestation.json"
 ```
@@ -196,7 +223,7 @@ Or verify the attestation you committed:
 Add `--sarif PATH` to emit a SARIF 2.1.0 log for GitHub code scanning (Security tab, PR check alerts that persist across runs and auto-close when fixed). The file is written in every mode that produces a verdict — gate, ratchet, `--update-baseline` (including structural refusal), and `--verify` — before the exit code is returned, so a failing gate still uploads. SARIF is file output only: `--json` stdout stays pure JSON. Exit codes are unchanged by a successful write; an unwritable `--sarif` path exits 2 after the normal report.
 
 ```bash
-node gate.js --sarif wantprompt.sarif prompts/*.md
+node ci-gate/gate.js --sarif wantprompt.sarif prompts/*.md
 echo $?   # 0 pass, 1 gate failed, 2 usage/write error
 ```
 
@@ -209,7 +236,7 @@ permissions:
 
 steps:
   - uses: actions/checkout@v4
-  - uses: jarrenmopar-star/wantprompt-ci-gate@v1
+  - uses: jarrenmopar-star/wantprompt/ci-gate@main
     id: wp-gate
     with:
       files: "prompts/system.md prompts/support.md"
@@ -228,7 +255,7 @@ The composite Action exposes this as the optional `sarif` input (default empty =
 ## Plain CLI (any CI, or local)
 
 ```bash
-node gate.js --attest attestation.json prompts/*.md
+node ci-gate/gate.js --attest attestation.json prompts/*.md
 echo $?   # 0 pass, 1 gate failed, 2 usage error
 ```
 
@@ -239,7 +266,7 @@ Hardening notes: directories, FIFOs and devices are rejected instead of crashing
 ## Tests
 
 ```bash
-node test-gate.js   # 202 checks: pass/fail paths, secrets, oversize, raw-byte hashing, digest tamper, verify drift/escape/symlink, baseline ratchet regressions/refusals, GitHub annotations/summary escaping + hostile filenames, SARIF shape/all 7 rules/all-pass [], per-dimension results + secret counts-only, structural, hostile/nested URI encoding, outside-cwd omission, fingerprint stability, ratchet grandfathered/regression/loosening-omitted/improved, update-baseline + structural-refusal SARIF, verify mismatch/ok/unlocated-warnings-omitted, CLI fail/pass/unwritable/duplicate/JSON purity/--attest combination/--baseline ratchet, the 1000-result cap, located-only/ruleIndex/security-severity, --sarif overwrite refusal, untrusted-attestation sanitization, changed-files mode (gated/skipped partition, changed_from attestation + digest, zero-changed pass, verify empty-files exception, ref validation, rename/staged/unstaged/untracked/deleted/outside-repo, flag injection, combine rules)
+node ci-gate/test-gate.js   # 232 checks: pass/fail paths, secrets, oversize, raw-byte hashing, digest tamper, verify drift/escape/symlink, baseline ratchet regressions/refusals, GitHub annotations/summary escaping + hostile filenames, SARIF shape/all 7 rules/all-pass [], per-dimension results + secret counts-only, structural, hostile/nested URI encoding, outside-cwd omission, fingerprint stability, ratchet grandfathered/regression/loosening/improved, update-baseline + structural-refusal SARIF, verify mismatch/ok/unlocated-warnings-omitted, CLI fail/pass/unwritable/duplicate/JSON purity/--attest combination/--baseline ratchet, the 1000-result cap, located-only/ruleIndex/security-severity, --sarif overwrite refusal, untrusted-attestation sanitization, changed-files mode (gated/skipped partition, changed_from attestation + digest, zero-changed pass, verify empty-files exception, ref validation, rename/staged/unstaged/untracked/deleted/outside-repo, flag injection, combine rules), glob expansion (segment/recursive `**`, `?`, classes incl. negation, `a**b`=`*`, dot rule incl. dot-directories, literal magic names, symlinked file/dir, sort/dedupe/relative form, zero-match and syntax/`..` caps exit 2 naming the pattern, injectable caps, `--changed-from` + `--attest` composition), policy config (auto-discovery, strict validation, override precedence CLI>override>global, last-match per dimension, exclude + exclude-all refusal, per-file effective thresholds in attestation/verify/baseline-loosening, config hash + excluded provenance, output-clobber refusal, SARIF loosening located per file)
 ```
 
 Free tier of WantPrompt's proof/CI-gate line. Hosted attestation history and batch regression diffs are the Pro layer — see https://wantprompt.com/proof.html
