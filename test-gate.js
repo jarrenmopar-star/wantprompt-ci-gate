@@ -4,7 +4,7 @@ const fs = require('fs'), os = require('os'), path = require('path'), crypto = r
   { execFileSync } = require('child_process');
 const { runGate, verifyAttestation, attestationDigest, parseArgs, main, validateBaseline, loadBaselineFile,
   escapeCommandData, escapeCommandProperty, annotationPath, gateAnnotations, verifyAnnotations,
-  gateSummary, verifySummary, mdCell, VERSION } = require('./gate.js');
+  gateSummary, verifySummary, mdCell, VERSION, expandGlobs } = require('./gate.js');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wp-gate-'));
 let pass = 0, fail = 0;
 function t(name, cond) { cond ? pass++ : fail++; console.log((cond ? 'ok   ' : 'FAIL ') + name); }
@@ -408,7 +408,7 @@ try {
       s.version === '2.1.0' && s.runs.length === 1 &&
       s.runs[0].tool.driver.name === 'WantPrompt CI Gate' &&
       s.runs[0].tool.driver.informationUri === 'https://wantprompt.com' &&
-      s.runs[0].tool.driver.version === '1.5.0' &&
+      s.runs[0].tool.driver.version === '1.6.0' &&
       ids.length === 7 && expected.every(function (id) { return ids.indexOf(id) !== -1; }) &&
       s.runs[0].automationDetails === undefined &&  // uploader names category; in-file id would override it
       s.runs[0].columnKind === 'utf16CodeUnits' &&
@@ -995,6 +995,251 @@ if (gitAvailable) {
   console.log('skip changed-from tests: git unavailable');
 }
 
+
+// --- v1.6.0 glob candidate expansion ---
+var globRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wp-glob-'));
+var globPrevCwd = process.cwd();
+process.chdir(globRoot);
+try {
+  fs.mkdirSync('prompts/sub/deep', { recursive: true });
+  fs.mkdirSync('.hidden', { recursive: true });
+  fs.mkdirSync('onlydir/inner', { recursive: true });
+  fs.writeFileSync('a.md', goodText);
+  fs.writeFileSync('b.md', goodText);
+  fs.writeFileSync('c.txt', 'not a prompt');
+  fs.writeFileSync('ab.md', goodText);
+  fs.writeFileSync('acb.md', goodText);
+  fs.writeFileSync('axxb.md', goodText);
+  fs.writeFileSync('prompts/a.md', goodText);
+  fs.writeFileSync('prompts/sub/b.md', goodText);
+  fs.writeFileSync('prompts/sub/deep/c.md', goodText);
+  fs.writeFileSync('prompts/sub/x.txt', 'not a prompt');
+  fs.writeFileSync('.hidden/prompt.md', goodText);
+  fs.writeFileSync('.secret.md', goodText);
+  fs.writeFileSync('star*file.md', goodText);
+  fs.symlinkSync(path.join(globRoot, 'prompts'), 'linkdir');
+  fs.symlinkSync(path.join(globRoot, 'a.md'), 'linkfile.md');
+
+  var capture = function (fn) {
+    var orig = console.log; var buf = '';
+    console.log = function () { buf += Array.prototype.join.call(arguments, ' ') + '\n'; };
+    var code;
+    try { code = fn(); } finally { console.log = orig; }
+    return { code: code, out: buf };
+  };
+  var captureErr = function (fn) {
+    var orig = console.error; var buf = '';
+    console.error = function () { buf += Array.prototype.join.call(arguments, ' ') + '\n'; };
+    var code;
+    try { code = fn(); } finally { console.error = orig; }
+    return { code: code, out: buf };
+  };
+
+  t('glob: expandGlobs exported', typeof expandGlobs === 'function');
+
+  // segment-only *.md is not recursive; dotfile and symlinked-dir children excluded
+  t('glob: *.md segment-only', (() => {
+    var r = expandGlobs(['*.md'], globRoot);
+    return !r.error && JSON.stringify(r.files) === JSON.stringify([
+      'a.md', 'ab.md', 'acb.md', 'axxb.md', 'b.md', 'linkfile.md', 'star*file.md'
+    ]);
+  })());
+  t('glob: *.md does not match dotfile', expandGlobs(['*.md'], globRoot).files.indexOf('.secret.md') === -1);
+
+  // **/*.md recursive incl. zero-dir level, skips dot-directories and symlinked dirs
+  t('glob: **/*.md recursive', (() => {
+    var r = expandGlobs(['**/*.md'], globRoot);
+    return !r.error && JSON.stringify(r.files) === JSON.stringify([
+      'a.md', 'ab.md', 'acb.md', 'axxb.md', 'b.md', 'linkfile.md',
+      'prompts/a.md', 'prompts/sub/b.md', 'prompts/sub/deep/c.md', 'star*file.md'
+    ]);
+  })());
+  t('glob: ** never descends into dot-dir', expandGlobs(['**/*.md'], globRoot).files.indexOf('.hidden/prompt.md') === -1 &&
+    expandGlobs(['**/*.md'], globRoot).files.indexOf('linkdir/a.md') === -1);
+
+  // anchored relative pattern
+  t('glob: prompts/**/*.md', (() => {
+    var r = expandGlobs(['prompts/**/*.md'], globRoot);
+    return !r.error && JSON.stringify(r.files) === JSON.stringify([
+      'prompts/a.md', 'prompts/sub/b.md', 'prompts/sub/deep/c.md'
+    ]);
+  })());
+
+  // ? and character classes incl. negation and ranges
+  t('glob: ? matches one char', (() => {
+    var r = expandGlobs(['?.md'], globRoot);
+    return !r.error && JSON.stringify(r.files) === JSON.stringify(['a.md', 'b.md']);
+  })());
+  t('glob: char class [ab]', (() => {
+    var r = expandGlobs(['[ab].md'], globRoot);
+    return !r.error && JSON.stringify(r.files) === JSON.stringify(['a.md', 'b.md']);
+  })());
+  t('glob: negated class [!c]', (() => {
+    var r = expandGlobs(['[!c].md'], globRoot);
+    return !r.error && JSON.stringify(r.files) === JSON.stringify(['a.md', 'b.md']);
+  })());
+  t('glob: range class [a-b]', (() => {
+    var r = expandGlobs(['[a-b].md'], globRoot);
+    return !r.error && JSON.stringify(r.files) === JSON.stringify(['a.md', 'b.md']);
+  })());
+
+  // ** inside a segment behaves as *
+  t('glob: a**b === a*b', (() => {
+    var ra = expandGlobs(['a**b.md'], globRoot);
+    var rb = expandGlobs(['a*b.md'], globRoot);
+    return !ra.error && !rb.error && JSON.stringify(ra.files) === JSON.stringify(rb.files) &&
+      JSON.stringify(ra.files) === JSON.stringify(['ab.md', 'acb.md', 'axxb.md']);
+  })());
+
+  // dot rule: explicit dot segment works, glob metachars skip leading dot
+  t('glob: .hidden/*.md explicit dot segment', (() => {
+    var r = expandGlobs(['.hidden/*.md'], globRoot);
+    return !r.error && JSON.stringify(r.files) === JSON.stringify(['.hidden/prompt.md']);
+  })());
+  t('glob: .hidden/**/*.md explicit dot segment', (() => {
+    var r = expandGlobs(['.hidden/**/*.md'], globRoot);
+    return !r.error && JSON.stringify(r.files) === JSON.stringify(['.hidden/prompt.md']);
+  })());
+  t('glob: .*.md matches dotfile, *.md does not', (() => {
+    var dot = expandGlobs(['.*.md'], globRoot);
+    var star = expandGlobs(['*.md'], globRoot);
+    return !dot.error && JSON.stringify(dot.files) === JSON.stringify(['.secret.md']) &&
+      star.files.indexOf('.secret.md') === -1;
+  })());
+
+  // zero matches fail closed via main() and via expandGlobs, error names the pattern
+  t('glob: zero matches -> main exit 2', captureErr(function () { return main(['nope/*.md']); }).code === 2);
+  t('glob: zero matches names pattern', (() => {
+    var r = captureErr(function () { return main(['nope/*.md']); });
+    return r.out.indexOf('nope/*.md') !== -1;
+  })());
+  t('glob: directory-only match = zero matches -> exit 2',
+    captureErr(function () { return main(['onlydir/*']); }).code === 2);
+  t('glob: expandGlobs zero match error names pattern', (() => {
+    var r = expandGlobs(['nope/*.md'], globRoot);
+    return !!r.error && r.error.indexOf('nope/*.md') !== -1;
+  })());
+
+  // invalid pattern syntax exit 2 naming the pattern
+  t('glob: unterminated [ -> exit 2 via main', captureErr(function () { return main(['foo[*.md']); }).code === 2);
+  t('glob: unterminated [ error names pattern', (() => {
+    var r = expandGlobs(['foo[*.md'], globRoot);
+    return !!r.error && r.error.indexOf('foo[*.md') !== -1 && r.error.indexOf('unterminated') !== -1;
+  })());
+  t('glob: empty class [] -> exit 2', captureErr(function () { return main(['[]x.md']); }).code === 2);
+  t('glob: empty class error names pattern', (() => {
+    var r = expandGlobs(['[]x.md'], globRoot);
+    return !!r.error && r.error.indexOf('[]x.md') !== -1;
+  })());
+
+  // .. segment rejected
+  t('glob: .. segment -> exit 2', captureErr(function () { return main(['prompts/*/../a.md']); }).code === 2);
+  t('glob: .. segment error names pattern', (() => {
+    var r = expandGlobs(['prompts/*/../a.md'], globRoot);
+    return !!r.error && r.error.indexOf('prompts/*/../a.md') !== -1;
+  })());
+
+  // literal file named with * stays literal
+  t('glob: literal star*file.md stays literal', (() => {
+    var r = expandGlobs(['star*file.md'], globRoot);
+    return !r.error && JSON.stringify(r.files) === JSON.stringify(['star*file.md']);
+  })());
+  t('glob: literal star*file.md gates normally', capture(function () { return main(['star*file.md']); }).code === 0);
+
+  // symlinked dir not traversed; symlinked file matched
+  t('glob: symlinked file matched', expandGlobs(['linkfile.md'], globRoot).error === undefined &&
+    expandGlobs(['*.md'], globRoot).files.indexOf('linkfile.md') !== -1);
+
+  // sorted bytewise per pattern; argument order; dedupe keeping first occurrence
+  t('glob: sorted + dedupe across overlapping patterns', (() => {
+    var r = expandGlobs(['b.md', 'a.md', '*.md'], globRoot);
+    return !r.error && JSON.stringify(r.files) === JSON.stringify([
+      'b.md', 'a.md', 'ab.md', 'acb.md', 'axxb.md', 'linkfile.md', 'star*file.md'
+    ]);
+  })());
+  t('glob: relative path form', (() => {
+    var r = expandGlobs(['prompts/**/*.md'], globRoot);
+    return !r.error && r.files.every(function (p) { return p.slice(0, 8) === 'prompts/' && p.charAt(0) !== '/'; });
+  })());
+
+  if (gitAvailable) {
+    // composition: glob + --changed-from gates only changed matched files
+    var cfRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wp-glob-cf-'));
+    execFileSync('git', ['init', '-b', 'main'], { cwd: cfRoot, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'cf-test@localhost'], { cwd: cfRoot, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'cf-test'], { cwd: cfRoot, stdio: 'pipe' });
+    execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: cfRoot, stdio: 'pipe' });
+    fs.mkdirSync(path.join(cfRoot, 'prompts'), { recursive: true });
+    fs.writeFileSync(path.join(cfRoot, 'prompts/a.md'), goodText);
+    fs.writeFileSync(path.join(cfRoot, 'prompts/b.md'), goodText);
+    execFileSync('git', ['add', '-A'], { cwd: cfRoot, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: cfRoot, stdio: 'pipe' });
+    fs.writeFileSync(path.join(cfRoot, 'prompts/b.md'), evil);
+    var prev = process.cwd();
+    process.chdir(cfRoot);
+    try {
+      var cap = capture(function () { return main(['--attest', 'att.json', '--changed-from', 'HEAD', 'prompts/*.md']); });
+      var att = JSON.parse(fs.readFileSync(path.join(cfRoot, 'att.json'), 'utf8'));
+      t('glob + --changed-from: only changed matched file gated', cap.code === 1 &&
+        cap.out.indexOf('FAIL prompts/b.md') !== -1 &&
+        cap.out.indexOf('SKIP unchanged vs HEAD: prompts/a.md') !== -1);
+      t('glob + --changed-from: counts see deduped expanded list', att.changed_from.candidates === 2 &&
+        att.changed_from.gated === 1 && att.changed_from.skipped[0] === 'prompts/a.md' &&
+        att.files.length === 1 && att.files[0].path === 'prompts/b.md');
+    } finally {
+      process.chdir(prev);
+    }
+  }
+
+  // glob + --attest lists expanded files
+  t('glob: --attest lists expanded files', (() => {
+    var attPath = path.join(globRoot, 'att.json');
+    var code = capture(function () { return main(['--attest', attPath, '**/*.md']); }).code;
+    var att = JSON.parse(fs.readFileSync(attPath, 'utf8'));
+    return code === 0 && JSON.stringify(att.files.map(function (f) { return f.path; })) === JSON.stringify([
+      'a.md', 'ab.md', 'acb.md', 'axxb.md', 'b.md', 'linkfile.md',
+      'prompts/a.md', 'prompts/sub/b.md', 'prompts/sub/deep/c.md', 'star*file.md'
+    ]);
+  })());
+
+  // caps injectable via opts for unit tests
+  t('glob: maxFiles cap names pattern', (() => {
+    var r = expandGlobs(['*.md'], globRoot, { maxFiles: 3 });
+    return !!r.error && r.error.indexOf('*.md') !== -1 && r.error.indexOf('more than 3 files matched') !== -1;
+  })());
+  t('glob: maxEntries cap names pattern', (() => {
+    var r = expandGlobs(['**/*'], globRoot, { maxEntries: 2 });
+    return !!r.error && r.error.indexOf('**/*') !== -1 && r.error.indexOf('directory entries') !== -1;
+  })());
+} finally {
+  process.chdir(globPrevCwd);
+}
+
+// --- v1.6.0 glob review regressions (Franco) ---
+(function () {
+  var d = fs.mkdtempSync(path.join(os.tmpdir(), 'wp-glob-regr-'));
+  fs.mkdirSync(path.join(d, 'prompts', 'sub'), { recursive: true });
+  ['prompts/a.md', 'prompts/.hidden.md', 'prompts/sub/b.md', 'weird\nname.md', 'back\\slash.md']
+    .forEach(function (f) { fs.writeFileSync(path.join(d, f), goodText); });
+  t('glob: trailing ** skips dotfiles',
+    JSON.stringify(expandGlobs(['prompts/**'], d).files) === '["prompts/a.md","prompts/sub/b.md"]');
+  t('glob: * and ? match newline in filename',
+    expandGlobs(['weird*name.md'], d).files.length === 1 &&
+    expandGlobs(['weird?name.md'], d).files.length === 1);
+  t('glob: backslash in class is literal, eats nothing',
+    expandGlobs(['back[\\]slash.md'], d).files.length === 1);
+  t('glob: duplicate-only glob is not zero-match',
+    !expandGlobs(['prompts/a.md', 'prompts/a*.md'], d).error);
+  t('glob: absolute pattern stays absolute and dedupes', (function () {
+    var r = expandGlobs([d + '/prompts/*.md', d + '/prompts/a*.md'], d);
+    return r.files.length === 1 && path.isAbsolute(r.files[0]);
+  })());
+  t('glob: trailing slash is an error', !!expandGlobs(['prompts/*/'], d).error);
+  t('glob: entries cap counts entries not directories',
+    !!expandGlobs(['*.md'], d, { maxEntries: 2 }).error);
+  t('glob: **/** neither blows up nor duplicates',
+    expandGlobs(['prompts/**/**/*.md'], d).files.length === 2);
+})();
 
 // --- vendored checks parity (published Action has no ../mcp/tools-lib.js) ---
 try {

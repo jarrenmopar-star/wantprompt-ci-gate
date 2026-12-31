@@ -16,7 +16,7 @@ try {
 }
 const { lintSystemPrompt, scanInjection, redact } = checks;
 
-const VERSION = '1.5.0';
+const VERSION = '1.6.0';
 const MAX_BYTES = 1024 * 1024;
 const DEFAULT_MIN_SCORE = 60;
 const DEFAULT_MAX_INJECTION = 29;
@@ -1268,15 +1268,287 @@ function parseArgs(argv) {
   if (updateBaselinePath && attestPath) return { error: '--update-baseline writes the attestation itself; drop --attest' };
   return {
     files: files, minScore: minScore, maxInjection: maxInjection,
-    attestPath: attestPath, verifyPath: verifyPath, baselinePath: baselinePath,
-    updateBaselinePath: updateBaselinePath, sarifPath: sarifPath, json: json, annotations: annotations,
+      attestPath: attestPath, verifyPath: verifyPath, baselinePath: baselinePath,
+      updateBaselinePath: updateBaselinePath, sarifPath: sarifPath, json: json, annotations: annotations,
     changedFrom: changedFrom,
   };
 }
 
-const USAGE = 'usage: node gate.js [--min-score N] [--max-injection N] [--changed-from REF] [--attest PATH] [--baseline PATH] [--sarif PATH] [--json] [--annotations|--no-annotations] <prompt-file...>\n' +
-  '       node gate.js --update-baseline <baseline.json> [--min-score N] [--max-injection N] [--sarif PATH] <prompt-file...>\n' +
+// --- v1.6.0 glob candidate expansion ---
+// A candidate argument containing `*`, `?` or `[` is a glob pattern unless a
+// file with that exact literal name exists (back-compat for weird filenames).
+// `*` = any run within one path segment (never `/`); `?` = one char within a
+// segment; `**` as a WHOLE segment = zero or more directories; `[...]` is a
+// character class with ranges and `[!...]`/`[^...]` negation; `**` inside a
+// segment behaves as `*`. No brace expansion, no extglob, backslash is a
+// literal character, and there is no escaping.
+// Dot rule: `*`/`?`/`[...]` never match a leading dot of a segment unless the
+// pattern segment itself starts with a dot; `**` never descends into
+// dot-directories. An explicit literal dot segment works (`.github/**/*.md`).
+// Only regular files match (symlinked files count); symlinked directories are
+// never traversed (cycle safety). Zero matches = hard error naming the pattern.
+// Caps: >5000 matched files total or >50000 directory entries scanned for one
+// pattern = hard error exit 2 naming the pattern. Relative patterns resolve
+// against cwd and matches are reported in the same relative form; absolute
+// patterns are anchored at their static prefix.
+const GLOB_MAX_FILES = 5000;
+const GLOB_MAX_ENTRIES = 50000;
+
+function globHasMagic(p) {
+  return p.indexOf('*') !== -1 || p.indexOf('?') !== -1 || p.indexOf('[') !== -1;
+}
+
+function globEscapeChar(c) {
+  return /[.+^${}()|\\]/.test(c) ? '\\' + c : c;
+}
+
+function globClassBody(body) {
+  var out = '', i = 0, pending = null;
+  while (i < body.length) {
+    var c = body.charAt(i);
+    if (c === '\\') {
+      if (pending != null) { out += globEscapeChar(pending); pending = null; }
+      pending = c; i++; continue;
+    }
+    if (c === '-' && pending != null && i + 1 < body.length) {
+      var nxt = body.charAt(i + 1);
+      if (nxt !== '[' && nxt !== ']') {
+        out += globEscapeChar(pending) + '-' + globEscapeChar(nxt);
+        pending = null; i += 2; continue;
+      }
+    }
+    if (pending != null) { out += globEscapeChar(pending); pending = null; }
+    pending = c; i++;
+  }
+  if (pending != null) out += globEscapeChar(pending);
+  try { new RegExp('[' + out + ']'); } catch (_e) { return { error: 'invalid character class' }; }
+  return { out: out };
+}
+
+function globCompileSegment(seg) {
+  var out = '', i = 0, pending = null;
+  while (i < seg.length) {
+    var c = seg.charAt(i);
+    if (c === '*') {
+      if (pending != null) { out += globEscapeChar(pending); pending = null; }
+      out += '[\\s\\S]*'; i++;
+    } else if (c === '?') {
+      if (pending != null) { out += globEscapeChar(pending); pending = null; }
+      out += '[\\s\\S]'; i++;
+    } else if (c === '[') {
+      if (pending != null) { out += globEscapeChar(pending); pending = null; }
+      var close = seg.indexOf(']', i + 1);
+      if (close === -1) return { error: 'unterminated character class' };
+      var body = seg.slice(i + 1, close);
+      if (body === '') return { error: 'empty character class' };
+      var negate = false;
+      if (body.charAt(0) === '!' || body.charAt(0) === '^') { negate = true; body = body.slice(1); }
+      if (body === '') return { error: 'empty character class' };
+      var cls = globClassBody(body);
+      if (cls.error) return cls;
+      out += negate ? '[^' + cls.out + ']' : '[' + cls.out + ']';
+      i = close + 1;
+    } else {
+      if (pending != null) { out += globEscapeChar(pending); pending = null; }
+      pending = c; i++;
+    }
+  }
+  if (pending != null) out += globEscapeChar(pending);
+  try { return { re: new RegExp('^' + out + '$') }; } catch (_e) { return { error: 'invalid character class' }; }
+}
+
+function globSegmentMatches(re, name, segStartsWithDot) {
+  if (!segStartsWithDot && name.charAt(0) === '.') return false;
+  return re.test(name);
+}
+
+function globClassify(full) {
+  var st;
+  try { st = fs.lstatSync(full); } catch (e) { return null; }
+  if (st.isSymbolicLink()) {
+    try { st = fs.statSync(full); } catch (e) { return null; } // broken symlink
+    if (st.isFile()) return 'file'; // symlinked file counts as a file
+    return null; // symlinked dir/device: never traverse, never match
+  }
+  if (st.isFile()) return 'file';
+  if (st.isDirectory()) return 'dir';
+  return null;
+}
+
+// expandGlobs(files, cwd, opts) -> { files: [...] } or { error: "..." }
+// opts.maxFiles / opts.maxEntries default to 5000 / 50000 and may be lowered
+// by unit tests. Matches per pattern are sorted bytewise; overall order is
+// argument order with each pattern replaced in place by its sorted matches;
+// duplicates across patterns/literals dedupe keeping first occurrence.
+function expandGlobs(files, cwd, opts) {
+  opts = opts || {};
+  var maxFiles = opts.maxFiles != null ? opts.maxFiles : GLOB_MAX_FILES;
+  var maxEntries = opts.maxEntries != null ? opts.maxEntries : GLOB_MAX_ENTRIES;
+  var result = [], seen = new Set();
+  var state = {
+    maxFiles: maxFiles, maxEntries: maxEntries,
+    entriesScanned: 0, matchedTotal: 0, patternMatches: 0, baseDir: cwd, cwd: cwd,
+    aborted: false, error: null, syntaxMsg: null, pattern: null, absolute: false, visited: null
+  };
+
+  function addMatch(abs) {
+    if (state.aborted) return;
+    state.patternMatches++;
+    var out = abs;
+    if (!state.absolute) {
+      var rel = path.relative(state.cwd, abs);
+      if (rel !== '..' && rel.slice(0, 3) !== '../') out = rel;
+    }
+    if (seen.has(out)) return;
+    state.matchedTotal++;
+    if (state.matchedTotal > state.maxFiles) { state.aborted = true; state.error = 'capFiles'; return; }
+    seen.add(out); result.push(out);
+  }
+
+  function scanDir(dir) {
+    var entries;
+    try { entries = fs.readdirSync(dir); } catch (e) { return []; }
+    state.entriesScanned += entries.length;
+    if (state.entriesScanned > state.maxEntries) { state.aborted = true; state.error = 'capEntries'; return null; }
+    return entries;
+  }
+
+  function matchAll(dir, relPrefix) {
+    if (state.aborted) return;
+    var entries = scanDir(dir);
+    if (entries === null) return;
+    for (var e = 0; e < entries.length; e++) {
+      var name = entries[e];
+      if (name.charAt(0) === '.') continue; // dot rule: ** matches no dotfiles/dot-dirs
+      var full = path.join(dir, name);
+      var kind = globClassify(full);
+      if (kind === 'file') {
+        addMatch(path.resolve(state.baseDir, path.join(relPrefix, name)));
+      } else if (kind === 'dir') {
+        matchAll(full, path.join(relPrefix, name));
+        if (state.aborted) return;
+      }
+    }
+  }
+
+  function matchRest(dir, rest, index, relPrefix) {
+    if (state.aborted) return;
+    var vkey = dir + '\0' + index;
+    if (state.visited.has(vkey)) return;
+    state.visited.add(vkey);
+    if (index === rest.length) { matchAll(dir, relPrefix); return; }
+    var seg = rest[index];
+    var last = (index === rest.length - 1);
+    if (seg === '**') {
+      matchRest(dir, rest, index + 1, relPrefix); // zero directories
+      if (state.aborted) return;
+      var entries = scanDir(dir);
+      if (entries === null) return;
+      for (var e = 0; e < entries.length; e++) {
+        var name = entries[e];
+        if (name.charAt(0) === '.') continue;
+        var full = path.join(dir, name);
+        if (globClassify(full) !== 'dir') continue;
+        matchRest(full, rest, index, path.join(relPrefix, name));
+        if (state.aborted) return;
+      }
+      return;
+    }
+    var compiled = globCompileSegment(seg);
+    if (compiled.error) {
+      state.aborted = true; state.error = 'syntax'; state.syntaxMsg = compiled.error; state.pattern = null;
+      return;
+    }
+    var dotSeg = seg.charAt(0) === '.';
+    var entries = scanDir(dir);
+    if (entries === null) return;
+    for (var e = 0; e < entries.length; e++) {
+      var name = entries[e];
+      if (!globSegmentMatches(compiled.re, name, dotSeg)) continue;
+      var full = path.join(dir, name);
+      var kind = globClassify(full);
+      if (kind === 'file' && last) {
+        addMatch(path.resolve(state.baseDir, path.join(relPrefix, name)));
+      } else if (kind === 'dir' && !last) {
+        matchRest(full, rest, index + 1, path.join(relPrefix, name));
+        if (state.aborted) return;
+      }
+    }
+  }
+
+  function expandOne(pattern) {
+    if (pattern.length > 1 && pattern.charAt(pattern.length - 1) === '/') {
+      state.aborted = true; state.error = 'syntax';
+      state.syntaxMsg = 'trailing slash: a glob pattern must name files, not a directory';
+      state.pattern = pattern; return;
+    }
+    state.absolute = path.isAbsolute(pattern);
+    state.visited = new Set();
+    var raw = pattern.split('/');
+    for (var s = 0; s < raw.length; s++) {
+      if (raw[s] === '..') {
+        state.aborted = true; state.error = 'dotdot'; state.pattern = pattern; return;
+      }
+    }
+    var parts = [];
+    for (var s = 0; s < raw.length; s++) { if (raw[s] !== '') parts.push(raw[s]); }
+    var base = path.isAbsolute(pattern) ? path.parse(cwd).root : cwd;
+    var i = 0;
+    for (; i < parts.length; i++) {
+      var seg = parts[i];
+      if (seg === '**' || globHasMagic(seg)) break;
+      base = path.join(base, seg);
+    }
+    state.baseDir = base;
+    state.patternMatches = 0;
+    matchRest(base, parts.slice(i), 0, '');
+    if (state.aborted) return;
+    if (state.patternMatches === 0) { state.aborted = true; state.error = 'zero'; state.pattern = pattern; return; }
+  }
+
+  for (var i = 0; i < files.length; i++) {
+    var f = files[i];
+    if (globHasMagic(f)) {
+      var literalExists = false;
+      // no path.resolve here: it would collapse a/../ segments before the .. check
+      try { literalExists = fs.existsSync(path.isAbsolute(f) ? f : cwd + '/' + f); } catch (_e) { literalExists = false; }
+      if (literalExists) {
+        if (seen.has(f)) continue;
+        seen.add(f); result.push(f);
+        continue;
+      }
+      var before = result.length;
+      state.entriesScanned = 0;
+      expandOne(f);
+      if (state.aborted) {
+        var msg;
+        if (state.error === 'capFiles') msg = 'glob pattern ' + JSON.stringify(f) + ': more than ' + maxFiles + ' files matched across all patterns';
+        else if (state.error === 'capEntries') msg = 'glob pattern ' + JSON.stringify(f) + ': scanned more than ' + maxEntries + ' directory entries';
+        else if (state.error === 'zero') msg = 'glob pattern ' + JSON.stringify(f) + ' matched no files';
+        else if (state.error === 'dotdot') msg = 'glob pattern ' + JSON.stringify(f) + ': a ".." path segment is not allowed';
+        else msg = 'glob pattern ' + JSON.stringify(f) + ': ' + (state.syntaxMsg || 'invalid pattern');
+        return { error: msg };
+      }
+      var slice = result.slice(before);
+      slice.sort(function (a, b) {
+        return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+      });
+      result.length = before;
+      for (var k = 0; k < slice.length; k++) result.push(slice[k]);
+    } else {
+      if (seen.has(f)) continue;
+      seen.add(f); result.push(f);
+    }
+  }
+  return { files: result };
+}
+
+const USAGE = 'usage: node gate.js [--min-score N] [--max-injection N] [--changed-from REF] [--attest PATH] [--baseline PATH] [--sarif PATH] [--json] [--annotations|--no-annotations] <prompt-file|glob...>\n' +
+  '       node gate.js --update-baseline <baseline.json> [--min-score N] [--max-injection N] [--sarif PATH] <prompt-file|glob...>\n' +
   '       node gate.js --verify <attestation.json> [--sarif PATH] [--json]\n' +
+  'A positional argument containing `*`, `?` or `[` is a glob pattern (`**` as a whole segment matches\n' +
+  'zero or more directories) unless a file with that exact literal name exists. Zero matches exit 2\n' +
+  'naming the pattern. Globs compose with --changed-from, --baseline, --update-baseline, --attest, --sarif.\n' +
   'annotations default on in GitHub Actions (GITHUB_ACTIONS=true); the job\n' +
   'summary is written whenever GITHUB_STEP_SUMMARY is set. --sarif writes a\n' +
   'SARIF 2.1.0 log for GitHub code scanning (file output, never stdout).';
@@ -1313,6 +1585,10 @@ function main(argv) {
       args, process.env);
     return result.exitCode;
   }
+
+  var expanded = expandGlobs(args.files, process.cwd());
+  if (expanded.error) { console.error('error: ' + expanded.error); return 2; }
+  args.files = expanded.files;
 
   if (args.baselinePath) {
     var loaded = loadBaselineFile(args.baselinePath);
@@ -1465,6 +1741,7 @@ module.exports = {
   compareBaseline: compareBaseline,
   attestationDigest: attestationDigest,
   parseArgs: parseArgs,
+  expandGlobs: expandGlobs,
   main: main,
   VERSION: VERSION,
   escapeCommandData: escapeCommandData,

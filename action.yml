@@ -6,7 +6,9 @@ branding:
   color: green
 inputs:
   files:
-    description: Space-separated prompt files to gate (e.g. "prompts/system.md prompts/support.md"). Required unless verify is set.
+    description: |
+      Space-separated prompt files or glob patterns to gate (e.g. "prompts/**/*.md"). Quote the value
+      in YAML; expansion is gate.js's job, never the shell's. Required unless verify is set.
     required: false
     default: ""
   changed-from:
