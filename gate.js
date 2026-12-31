@@ -1,0 +1,1481 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { execFileSync } = require('child_process');
+
+// Local dev: ../mcp/tools-lib.js is the single source of truth. Published
+// GitHub Action: the repo checkout has no mcp/tools-lib.js, so fall back to
+// the vendored copy in ./checks.js (parity asserted in test-gate.js).
+let checks;
+try {
+  checks = require('../mcp/tools-lib.js');
+} catch (_e) {
+  checks = require('./checks.js');
+}
+const { lintSystemPrompt, scanInjection, redact } = checks;
+
+const VERSION = '1.5.0';
+const MAX_BYTES = 1024 * 1024;
+const DEFAULT_MIN_SCORE = 60;
+const DEFAULT_MAX_INJECTION = 29;
+
+function sha256(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+// Deterministic JSON: object keys sorted at every depth, so the attestation
+// digest is stable regardless of key insertion order.
+function canonical(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
+  const keys = Object.keys(value).sort();
+  return '{' + keys.map(function (k) {
+    return JSON.stringify(k) + ':' + canonical(value[k]);
+  }).join(',') + '}';
+}
+
+function attestationDigest(attestation) {
+  const copy = Object.assign({}, attestation);
+  delete copy.digest;
+  return sha256(Buffer.from(canonical(copy), 'utf8'));
+}
+
+// --changed-from REF validation: fail-closed. Only characters that cannot be
+// used to inject options or path traversal into a git rev-parse/diff call.
+function changedFromRefError(ref) {
+  if (ref === '') return '--changed-from needs a non-empty ref';
+  if (ref.charAt(0) === '-') return '--changed-from ref must not start with "-": ' + ref;
+  if (/[\s\0-\x1f\x7f]/.test(ref)) return '--changed-from ref contains whitespace or control characters: ' + ref;
+  if (ref.indexOf('..') !== -1) return '--changed-from ref must not contain "..": ' + ref;
+  if (ref.indexOf('@{') !== -1) return '--changed-from ref must not contain "@{": ' + ref;
+  if (ref.indexOf('\\') !== -1) return '--changed-from ref must not contain backslash: ' + ref;
+  if (/[:?*[]/.test(ref)) return '--changed-from ref contains a forbidden character: ' + ref;
+  if (/[^A-Za-z0-9.\/_\-~^]/.test(ref)) return '--changed-from ref contains a forbidden character: ' + ref;
+  return null;
+}
+
+const GIT_TIMEOUT = 30000;
+const GIT_MAX_BUFFER = 16 * 1024 * 1024;
+
+// Run one git command (execFileSync only, never a shell, never a string-built
+// command) at repoRoot. Any failure is surfaced as a changed-set error so the
+// caller fails closed instead of gating all or gating none.
+function gitCapture(args, repoRoot, op) {
+  try {
+    return execFileSync('git', args, {
+      encoding: 'utf8',
+      timeout: GIT_TIMEOUT,
+      maxBuffer: GIT_MAX_BUFFER,
+      cwd: repoRoot,
+    });
+  } catch (e) {
+    if (e.code === 'ENOENT') throw new Error('git binary not found');
+    throw new Error(op + ' failed: ' + e.message);
+  }
+}
+
+// Union of changed paths vs REF: three-dot diff (merge-base -> HEAD), unstaged
+// vs index, staged vs HEAD, plus untracked files. Parse -z name-status:
+// STATUS\0path\0 normally, R100/C100\0old\0new\0 for renames/copies (both
+// paths enter the set). Deleted files stay in the set.
+function computeChangedSet(ref) {
+  var repoRoot;
+  try {
+    repoRoot = gitCapture(['rev-parse', '--show-toplevel'], null,
+      'git rev-parse --show-toplevel').replace(/\r?\n$/, '');
+  } catch (e) {
+    return { error: 'not a git repository (' + e.message + ')' };
+  }
+  try {
+    gitCapture(['rev-parse', '--verify', '--quiet', ref + '^{commit}'], repoRoot,
+      'git rev-parse --verify --quiet ' + ref + '^{commit}');
+  } catch (e) {
+    return { error: 'ref does not resolve to a commit: ' + e.message };
+  }
+  var changed = new Set();
+  var collect = function (out) {
+    var tokens = String(out).split('\0');
+    for (var i = 0; i < tokens.length; ) {
+      var status = tokens[i++];
+      if (status === '') continue;
+      var twoPaths = (status.charAt(0) === 'R' || status.charAt(0) === 'C');
+      if (twoPaths) {
+        var old = tokens[i++];
+        var nu = tokens[i++];
+        if (old) changed.add(old);
+        if (nu) changed.add(nu);
+      } else {
+        var p = tokens[i++];
+        if (p) changed.add(p);
+      }
+    }
+  };
+  var ops = [
+    ['diff', '--name-status', '-z', '-M', ref + '...HEAD', '--'],
+    ['diff', '--name-status', '-z', '-M', '--'],
+    ['diff', '--cached', '--name-status', '-z', '-M', '--'],
+  ];
+  for (var o = 0; o < ops.length; o++) {
+    try {
+      collect(gitCapture(ops[o], repoRoot, 'git ' + ops[o].join(' ')));
+    } catch (e) {
+      return { error: e.message };
+    }
+  }
+  // ls-files emits plain NUL-separated paths, NOT name-status pairs: feeding
+  // it through collect() would treat every other path as a status token and
+  // silently drop untracked candidates from the changed set.
+  try {
+    var untracked = gitCapture(['ls-files', '--others', '--exclude-standard', '-z'],
+      repoRoot, 'git ls-files --others');
+    untracked.split('\0').forEach(function (p) { if (p) changed.add(p); });
+  } catch (e) {
+    return { error: e.message };
+  }
+  return { set: changed, repoRoot: repoRoot };
+}
+
+// Resolve a CLI candidate against cwd and return its repo-relative POSIX path
+// versus repo root, or null when it lies outside the repository (it cannot be
+// proved unchanged, so gating it would be unsound).
+function candidateRepoPath(candidate, repoRoot) {
+  var resolved = path.resolve(process.cwd(), candidate);
+  // git reports the real repo root; resolve symlinks in the candidate's
+  // parent (the candidate itself may be deleted) so a symlinked checkout
+  // path (e.g. /tmp on macOS) still matches instead of erroring outside-repo.
+  try {
+    resolved = path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved));
+  } catch (_e) { /* parent gone too: fall through with the lexical path */ }
+  var root = repoRoot;
+  try { root = fs.realpathSync(repoRoot); } catch (_e) { /* keep lexical */ }
+  if (resolved !== root && resolved.indexOf(root + path.sep) !== 0) return null;
+  return path.relative(root, resolved).split(path.sep).join('/');
+}
+
+function processFile(filePath, opts) {
+  const minScore = opts.minScore != null ? opts.minScore : DEFAULT_MIN_SCORE;
+  const maxInjection = opts.maxInjection != null ? opts.maxInjection : DEFAULT_MAX_INJECTION;
+
+  const entry = {
+    path: filePath,
+    sha256: null,
+    bytes: 0,
+    symlink: false,
+    lint_score: 0,
+    injection_score: 0,
+    secrets_found: 0,
+    verdict: 'fail',
+    structural: false,
+    reasons: [],
+  };
+
+  let stat;
+  try {
+    entry.symlink = fs.lstatSync(filePath).isSymbolicLink();
+    stat = fs.statSync(filePath); // follows symlinks: target must be a real file
+  } catch (_e) {
+    entry.structural = true;
+    entry.reasons.push('file not found: ' + filePath);
+    return entry;
+  }
+
+  // Directories crash readFileSync, FIFOs/devices can block forever in CI.
+  if (!stat.isFile()) {
+    entry.structural = true;
+    entry.reasons.push('not a regular file: ' + filePath);
+    return entry;
+  }
+
+  entry.bytes = stat.size;
+
+  if (stat.size > MAX_BYTES) {
+    entry.sha256 = null; // never load an oversize file just to hash it
+    entry.structural = true;
+    entry.reasons.push('file exceeds 1 MB limit (' + stat.size + ' bytes)');
+    return entry;
+  }
+
+  let buf;
+  try {
+    buf = fs.readFileSync(filePath);
+  } catch (e) {
+    entry.structural = true;
+    entry.reasons.push('unable to read file: ' + e.message);
+    return entry;
+  }
+
+  // A file still being written must not produce an attestation for bytes
+  // that no longer exist.
+  try {
+    const after = fs.statSync(filePath);
+    if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || buf.length !== stat.size) {
+      entry.structural = true;
+    entry.reasons.push('file changed while reading: ' + filePath);
+      entry.bytes = buf.length;
+      entry.sha256 = sha256(buf);
+      return entry;
+    }
+  } catch (_e) {
+    entry.structural = true;
+    entry.reasons.push('file changed while reading: ' + filePath);
+    entry.bytes = buf.length;
+    entry.sha256 = sha256(buf);
+    return entry;
+  }
+
+  // Hash the raw bytes: the attestation proves exactly which bytes passed,
+  // including BOM/CRLF/encoding, not a lossy text decoding of them.
+  entry.sha256 = sha256(buf);
+
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch (_e) {
+    entry.structural = true;
+    entry.reasons.push('file is not valid UTF-8');
+    return entry;
+  }
+
+  if (!text.trim()) {
+    entry.structural = true;
+    entry.reasons.push('file is empty');
+    return entry;
+  }
+
+  let lint, inj, red;
+  try {
+    lint = lintSystemPrompt(text);
+    inj = scanInjection(text);
+    red = redact(text);
+  } catch (e) {
+    entry.structural = true;
+    entry.reasons.push('scanner error: ' + e.message);
+    return entry;
+  }
+  entry.lint_score = lint.score;
+  entry.injection_score = inj.score;
+  entry.secrets_found = red.total;
+
+  if (entry.lint_score < minScore) {
+    entry.reasons.push('lint score ' + entry.lint_score + ' below threshold ' + minScore);
+  }
+  if (entry.injection_score > maxInjection) {
+    entry.reasons.push('injection score ' + entry.injection_score + ' exceeds threshold ' + maxInjection);
+  }
+  if (entry.secrets_found > 0) {
+    entry.reasons.push(entry.secrets_found + ' secret pattern(s) detected');
+  }
+
+  entry.verdict = entry.reasons.length === 0 ? 'pass' : 'fail';
+  return entry;
+}
+
+function runGate(files, opts) {
+  const options = Object.assign(
+    { minScore: DEFAULT_MIN_SCORE, maxInjection: DEFAULT_MAX_INJECTION },
+    opts || {}
+  );
+
+  const seen = new Set();
+  const unique = files.filter(function (f) {
+    if (seen.has(f)) return false;
+    seen.add(f);
+    return true;
+  });
+
+  const results = unique.map(function (f) {
+    return processFile(f, options);
+  });
+
+  const allPass = results.length > 0 && results.every(function (r) { return r.verdict === 'pass'; });
+  const verdict = allPass ? 'pass' : 'fail';
+  const exitCode = allPass ? 0 : 1;
+
+  const attestation = {
+    tool: 'wantprompt-ci-gate',
+    version: VERSION,
+    generated_at: new Date().toISOString(),
+    thresholds: { min_score: options.minScore, max_injection: options.maxInjection },
+    verdict: verdict,
+    files: results,
+  };
+  // Baseline ratchet: attestation.verdict stays absolute (every file vs
+  // thresholds); attestation.ratchet is the adoption verdict — legacy
+  // failures grandfathered, only regressions fail. Digest covers both.
+  let finalExit = exitCode;
+  if (options.baseline) {
+    attestation.ratchet = compareBaseline(results, options.baseline, options);
+    finalExit = attestation.ratchet.verdict === 'pass' ? 0 : 1;
+  }
+  // Changed-files mode: the changed_from block is part of the attested state,
+  // so it is added before the digest and covered by it.
+  if (options.changedFromAtt) attestation.changed_from = options.changedFromAtt;
+  attestation.digest = attestationDigest(attestation);
+
+  return { attestation: attestation, exitCode: finalExit, results: results };
+}
+
+// --- baseline ratchet (v1.2) ---
+// Turning a gate on for legacy prompts fails CI on day one, so nobody turns
+// it on. A baseline is a prior attestation: files already failing are
+// grandfathered, and the run fails only on regression — lint drop,
+// injection rise, new secrets, a new failing file, pass->fail, structural
+// errors (missing/oversize/invalid: never grandfathered), or loosening the
+// thresholds the baseline was recorded under.
+function baselineKey(p) { return path.normalize(p); }
+
+function validateBaseline(baseline) {
+  const problems = [];
+  if (!baseline || typeof baseline !== 'object' || Array.isArray(baseline)) {
+    return ['baseline is not a JSON object'];
+  }
+  if (baseline.tool !== 'wantprompt-ci-gate') problems.push('unexpected tool: ' + JSON.stringify(baseline.tool));
+  if (typeof baseline.digest !== 'string' || !baseline.digest) {
+    problems.push('baseline has no digest: re-create it with --update-baseline (tamper evidence required)');
+  } else if (baseline.digest !== attestationDigest(baseline)) {
+    problems.push('baseline digest mismatch: baseline was modified after generation');
+  }
+  if (!Array.isArray(baseline.files) || baseline.files.length === 0) {
+    problems.push('baseline lists no files');
+    return problems;
+  }
+  const seen = new Set();
+  baseline.files.forEach(function (f, i) {
+    const label = 'baseline files[' + i + ']' + (f && f.path ? ' (' + f.path + ')' : '');
+    if (!f || typeof f.path !== 'string' || !f.path) { problems.push(label + ': missing path'); return; }
+    if (path.isAbsolute(f.path)) problems.push(label + ': absolute paths are not allowed in a baseline');
+    const key = baselineKey(f.path);
+    if (key === '..' || key.startsWith('..' + path.sep)) problems.push(label + ': path escapes the working directory');
+    if (seen.has(key)) problems.push(label + ': duplicate baseline path');
+    seen.add(key);
+    [['lint_score', 100], ['injection_score', 100], ['secrets_found', 100000]].forEach(function (pair) {
+      if (!Number.isInteger(f[pair[0]]) || f[pair[0]] < 0 || f[pair[0]] > pair[1]) {
+        problems.push(label + ': ' + pair[0] + ' missing or out of range');
+      }
+    });
+    if (f.verdict !== 'pass' && f.verdict !== 'fail') problems.push(label + ': verdict missing or invalid');
+  });
+  return problems;
+}
+
+function loadBaselineFile(baselinePath) {
+  let stat;
+  try { stat = fs.statSync(baselinePath); } catch (e) {
+    return { error: 'cannot read baseline ' + baselinePath + ': ' + e.message };
+  }
+  if (!stat.isFile()) return { error: 'baseline is not a regular file: ' + baselinePath };
+  if (stat.size > 10 * 1024 * 1024) return { error: 'baseline exceeds 10 MB limit (' + stat.size + ' bytes)' };
+  let baseline;
+  try {
+    baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf8'));
+  } catch (e) {
+    return { error: 'cannot parse baseline ' + baselinePath + ': ' + e.message };
+  }
+  const problems = validateBaseline(baseline);
+  if (problems.length) return { error: 'invalid baseline: ' + problems.join('; ') };
+  return { baseline: baseline };
+}
+
+function compareBaseline(results, baseline, opts) {
+  const regressions = [];
+  const grandfathered = [];
+  const improved = [];
+  const newFiles = [];
+  const baseByKey = new Map();
+  baseline.files.forEach(function (f) { baseByKey.set(baselineKey(f.path), f); });
+
+  const bt = baseline.thresholds;
+  if (bt && Number.isInteger(bt.min_score) && opts.minScore < bt.min_score) {
+    regressions.push('min-score loosened vs baseline (' + bt.min_score + ' -> ' + opts.minScore + ')');
+  }
+  if (bt && Number.isInteger(bt.max_injection) && opts.maxInjection > bt.max_injection) {
+    regressions.push('max-injection loosened vs baseline (' + bt.max_injection + ' -> ' + opts.maxInjection + ')');
+  }
+
+  const currentKeys = new Set();
+  results.forEach(function (r) {
+    const key = baselineKey(r.path);
+    currentKeys.add(key);
+    const base = baseByKey.get(key);
+    if (r.structural) {
+      regressions.push(r.path + ': structural error (' + r.reasons.join('; ') + ') — never grandfathered');
+      return;
+    }
+    if (!base) {
+      newFiles.push(r.path);
+      if (r.verdict !== 'pass') {
+        regressions.push(r.path + ': new file fails the gate (' + r.reasons.join('; ') + ')');
+      }
+      return;
+    }
+    const before = regressions.length;
+    if (r.lint_score < base.lint_score) {
+      regressions.push(r.path + ': lint score dropped ' + base.lint_score + ' -> ' + r.lint_score);
+    }
+    if (r.injection_score > base.injection_score) {
+      regressions.push(r.path + ': injection score rose ' + base.injection_score + ' -> ' + r.injection_score);
+    }
+    if (r.secrets_found > base.secrets_found) {
+      regressions.push(r.path + ': secret patterns rose ' + base.secrets_found + ' -> ' + r.secrets_found);
+    }
+    if (base.verdict === 'pass' && r.verdict !== 'pass' && regressions.length === before) {
+      regressions.push(r.path + ': was passing in baseline, now fails (' + r.reasons.join('; ') + ')');
+    }
+    if (regressions.length === before) {
+      if (r.verdict !== 'pass') grandfathered.push(r.path);
+      else if (base.verdict !== 'pass') improved.push(r.path);
+    }
+  });
+
+  const removedFiles = baseline.files
+    .filter(function (f) { return !currentKeys.has(baselineKey(f.path)); })
+    .map(function (f) { return f.path; });
+
+  return {
+    verdict: regressions.length === 0 ? 'pass' : 'fail',
+    baseline_digest: baseline.digest || null,
+    regressions: regressions,
+    grandfathered: grandfathered,
+    improved: improved,
+    new_files: newFiles,
+    removed_files: removedFiles,
+  };
+}
+
+// Changed-files attestation exception: an empty files list verifies only when
+// the digest is present and matches, changed_from is an object with gated ===
+// 0, skipped an array, ref a non-empty string, and the verdict is pass.
+function changedFromEmptyOk(attestation) {
+  if (attestation.verdict !== 'pass') return false;
+  if (typeof attestation.digest !== 'string' || !attestation.digest) return false;
+  if (attestation.digest !== attestationDigest(attestation)) return false;
+  var cf = attestation.changed_from;
+  if (!cf || typeof cf !== 'object' || Array.isArray(cf)) return false;
+  if (cf.gated !== 0) return false;
+  if (!Array.isArray(cf.skipped)) return false;
+  if (cf.candidates !== cf.skipped.length) return false;
+  if (typeof cf.ref !== 'string' || cf.ref === '') return false;
+  return true;
+}
+
+// Re-check a committed attestation against the files on disk now: digest
+// (tamper evidence), per-file raw-byte hash, scores recomputed under the
+// attested thresholds, and verdict consistency. Paths in an attestation are
+// untrusted input, so they must resolve inside the working directory —
+// a crafted attestation must not make CI hash files outside the repo.
+function verifyAttestation(attestation, opts) {
+  const options = opts || {};
+  const cwd = options.cwd || process.cwd();
+  const problems = [];
+  const warnings = [];
+
+  if (!attestation || typeof attestation !== 'object' || Array.isArray(attestation)) {
+    return { ok: false, exitCode: 1, problems: ['attestation is not a JSON object'], warnings: warnings };
+  }
+  if (attestation.tool !== 'wantprompt-ci-gate') {
+    problems.push('unexpected tool: ' + JSON.stringify(attestation.tool));
+  }
+  if (!Array.isArray(attestation.files)) {
+    problems.push('attestation files is not an array');
+    return { ok: false, exitCode: 1, problems: problems, warnings: warnings };
+  }
+  // An empty files list passes verification only for a changed-from run that
+  // gated nothing: digest present and matching, changed_from an object with
+  // gated === 0, skipped an array, ref a non-empty string, verdict pass.
+  if (attestation.files.length === 0 && !changedFromEmptyOk(attestation)) {
+    problems.push('attestation lists no files');
+    return { ok: false, exitCode: 1, problems: problems, warnings: warnings };
+  }
+
+  if (typeof attestation.digest === 'string') {
+    if (attestation.digest !== attestationDigest(attestation)) {
+      problems.push('digest mismatch: attestation was modified after generation');
+    }
+  } else {
+    warnings.push('no digest (pre-1.1 attestation): tamper evidence unavailable');
+  }
+
+  let minScore = DEFAULT_MIN_SCORE;
+  let maxInjection = DEFAULT_MAX_INJECTION;
+  if (attestation.thresholds && typeof attestation.thresholds === 'object') {
+    if (Number.isInteger(attestation.thresholds.min_score)) minScore = attestation.thresholds.min_score;
+    if (Number.isInteger(attestation.thresholds.max_injection)) maxInjection = attestation.thresholds.max_injection;
+  } else {
+    warnings.push('no thresholds recorded (pre-1.1 attestation): assuming defaults ' +
+      DEFAULT_MIN_SCORE + '/' + DEFAULT_MAX_INJECTION);
+  }
+
+  const gen = Date.parse(attestation.generated_at);
+  if (isNaN(gen)) warnings.push('generated_at missing or unparseable');
+  else if (gen > Date.now() + 5 * 60 * 1000) warnings.push('generated_at is in the future');
+
+  const cwdReal = fs.realpathSync(cwd);
+  let allPass = true;
+
+  attestation.files.forEach(function (claimed, i) {
+    const label = 'files[' + i + ']' + (claimed && claimed.path ? ' (' + claimed.path + ')' : '');
+    if (!claimed || typeof claimed.path !== 'string' || !claimed.path) {
+      problems.push(label + ': missing path');
+      allPass = false;
+      return;
+    }
+    if (path.isAbsolute(claimed.path)) {
+      problems.push(label + ': absolute paths are not verifiable');
+      allPass = false;
+      return;
+    }
+    const resolved = path.resolve(cwdReal, claimed.path);
+    if (resolved !== cwdReal && !resolved.startsWith(cwdReal + path.sep)) {
+      problems.push(label + ': path escapes the working directory');
+      allPass = false;
+      return;
+    }
+    let real;
+    try {
+      real = fs.realpathSync(resolved);
+    } catch (_e) {
+      problems.push(label + ': file missing on disk');
+      allPass = false;
+      return;
+    }
+    if (real !== cwdReal && !real.startsWith(cwdReal + path.sep)) {
+      problems.push(label + ': symlink target escapes the working directory');
+      allPass = false;
+      return;
+    }
+
+    const now = processFile(resolved, { minScore: minScore, maxInjection: maxInjection });
+    if (now.sha256 !== claimed.sha256) {
+      problems.push(label + ': sha256 mismatch (file changed since attestation)');
+    }
+    if (now.bytes !== claimed.bytes) {
+      problems.push(label + ': byte count mismatch (' + claimed.bytes + ' attested, ' + now.bytes + ' now)');
+    }
+    if (now.lint_score !== claimed.lint_score) {
+      problems.push(label + ': lint score mismatch (' + claimed.lint_score + ' attested, ' + now.lint_score + ' now)');
+    }
+    if (now.injection_score !== claimed.injection_score) {
+      problems.push(label + ': injection score mismatch (' + claimed.injection_score + ' attested, ' + now.injection_score + ' now)');
+    }
+    if (now.secrets_found !== claimed.secrets_found) {
+      problems.push(label + ': secrets count mismatch');
+    }
+    if (Object.prototype.hasOwnProperty.call(claimed, 'structural') && now.structural !== claimed.structural) {
+      problems.push(label + ': structural flag mismatch');
+    }
+    if (now.verdict !== claimed.verdict) {
+      problems.push(label + ': verdict mismatch (' + claimed.verdict + ' attested, ' + now.verdict + ' now)');
+    }
+    if (claimed.verdict !== 'pass') allPass = false;
+  });
+
+  if (attestation.verdict === 'pass' && !allPass) {
+    problems.push('overall verdict "pass" but at least one file did not pass');
+  }
+  if (attestation.verdict !== 'pass' && attestation.verdict !== 'fail') {
+    problems.push('overall verdict missing or invalid: ' + JSON.stringify(attestation.verdict));
+  }
+
+  const ok = problems.length === 0;
+  return { ok: ok, exitCode: ok ? 0 : 1, problems: problems, warnings: warnings };
+}
+
+// --- GitHub Actions annotations + job summary (v1.3) ---
+// A red X with a log line is where prompt gates go to be ignored. In
+// Actions, failures become file annotations on the PR diff, grandfathered
+// legacy failures become warnings (never errors — the ratchet passed),
+// and a markdown table lands in the job summary. Filenames and reasons
+// are untrusted: workflow-command data escapes %/CR/LF, properties also
+// escape : and , (a raw newline in a filename would otherwise forge a
+// second workflow command); summary cells escape markdown structure.
+// Secret values never appear: reasons carry counts only, as everywhere.
+const MAX_ANNOTATIONS = 50;
+const MAX_SUMMARY_ROWS = 200;
+
+function escapeCommandData(s) {
+  return String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+}
+function escapeCommandProperty(s) {
+  return escapeCommandData(s).replace(/:/g, '%3A').replace(/,/g, '%2C');
+}
+
+// Repo-relative path for the file= property, or null when the path is
+// outside the working directory (GitHub cannot annotate it, and echoing
+// an absolute runner path helps nobody). The path still appears, escaped,
+// in the message text.
+function annotationPath(p, cwd) {
+  let rel = p;
+  if (path.isAbsolute(p)) rel = path.relative(cwd || process.cwd(), p);
+  rel = rel.split(path.sep).join('/');
+  if (rel.startsWith('./')) rel = rel.slice(2);
+  if (!rel || rel === '..' || rel.startsWith('../')) return null;
+  return rel;
+}
+
+function annotationLine(level, file, message, cwd) {
+  const rel = file ? annotationPath(file, cwd) : null;
+  const props = (rel ? 'file=' + escapeCommandProperty(rel) + ',' : '') +
+    'title=' + escapeCommandProperty('WantPrompt CI Gate');
+  return '::' + level + ' ' + props + '::' + escapeCommandData(message);
+}
+
+function capAnnotations(lines) {
+  if (lines.length <= MAX_ANNOTATIONS) return lines;
+  const kept = lines.slice(0, MAX_ANNOTATIONS - 1);
+  kept.push(annotationLine('warning', null,
+    (lines.length - kept.length) + ' more WantPrompt annotation(s) truncated; see the job summary / attestation'));
+  return kept;
+}
+
+// mode: 'gate' (absolute, or ratchet when attestation.ratchet present) or
+// 'baseline' (recording a baseline: failures are grandfathered warnings).
+function gateAnnotations(out, mode, cwd) {
+  const lines = [];
+  const ratchet = out.attestation.ratchet;
+  if (mode === 'baseline') {
+    out.results.forEach(function (r) {
+      if (r.verdict !== 'pass') {
+        lines.push(annotationLine('warning', r.path,
+          'grandfathered in new baseline: ' + r.reasons.join('; ') +
+          ' (lint=' + r.lint_score + ' injection=' + r.injection_score + ' secrets=' + r.secrets_found + ')', cwd));
+      }
+    });
+    lines.push(annotationLine('notice', null,
+      'baseline recorded: ' + out.results.length + ' file(s), ' +
+      out.results.filter(function (r) { return r.verdict !== 'pass'; }).length +
+      ' grandfathered failure(s); CI now fails only on regression', cwd));
+    return capAnnotations(lines);
+  }
+  if (ratchet) {
+    const known = out.results.map(function (r) { return r.path; });
+    ratchet.regressions.forEach(function (reg) {
+      const hit = known.filter(function (p) { return reg.startsWith(p + ': '); })[0];
+      lines.push(annotationLine('error', hit || null, 'regression vs baseline: ' + reg, cwd));
+    });
+    ratchet.grandfathered.forEach(function (f) {
+      lines.push(annotationLine('warning', f, 'grandfathered by baseline, still failing — fix and re-baseline to lock it in', cwd));
+    });
+    ratchet.improved.forEach(function (f) {
+      lines.push(annotationLine('notice', f, 'now passing, was failing in baseline — re-baseline to lock the gain in', cwd));
+    });
+    ratchet.removed_files.forEach(function (f) {
+      lines.push(annotationLine('warning', f, 'in baseline but not gated this run', cwd));
+    });
+    if (ratchet.verdict === 'pass' && !ratchet.regressions.length) {
+      lines.push(annotationLine('notice', null,
+        'ratchet pass: no regressions vs baseline (' + ratchet.grandfathered.length + ' grandfathered)', cwd));
+    }
+    return capAnnotations(lines);
+  }
+  out.results.forEach(function (r) {
+    if (r.verdict !== 'pass') {
+      lines.push(annotationLine('error', r.path,
+        r.reasons.join('; ') + ' (lint=' + r.lint_score + ' injection=' + r.injection_score +
+        ' secrets=' + r.secrets_found + ')', cwd));
+    }
+  });
+  if (!lines.length) {
+    if (out.attestation.changed_from && out.attestation.changed_from.gated === 0) {
+      lines.push(annotationLine('notice', null,
+        'no candidate prompt files changed vs ' + out.attestation.changed_from.ref, cwd));
+    } else {
+      lines.push(annotationLine('notice', null,
+        'all ' + out.results.length + ' prompt file(s) passed the gate', cwd));
+    }
+  }
+  return capAnnotations(lines);
+}
+
+function verifyAnnotations(result, attestation, cwd) {
+  const lines = [];
+  result.problems.forEach(function (p) {
+    const m = p.match(/^files\[\d+\] \((.+)\): /);
+    lines.push(annotationLine('error', m ? m[1] : null, 'attestation verification: ' + p, cwd));
+  });
+  result.warnings.forEach(function (w) {
+    lines.push(annotationLine('warning', null, 'attestation verification: ' + w, cwd));
+  });
+  if (result.ok) {
+    lines.push(annotationLine('notice', null,
+      'attestation verified: ' + attestation.files.length + ' file(s) match, verdict ' + attestation.verdict, cwd));
+  }
+  return capAnnotations(lines);
+}
+
+// --- SARIF 2.1.0 for GitHub code scanning (v1.4) ---
+// Pure builders: no I/O in here. gateSarif(out, mode, cwd) turns a gate/ratchet/
+// baseline run into a SARIF log; verifySarif(result, attestation, cwd) turns a
+// --verify result into one. The CLI writes the object to PATH after the normal
+// report, so stdout stays pure and exit codes are unchanged by a successful
+// write (a failed write exits 2, like --attest).
+//
+// Filenames are untrusted. URIs are built per path segment with
+// encodeURIComponent so spaces, '#', '?', '%', newlines, backslashes and
+// non-ASCII cannot break or forge a URI (on POSIX a backslash is a literal
+// filename character and is encoded, not treated as a separator). A path
+// outside the working directory gets no location at all (never a '../' or
+// absolute URI). GitHub code scanning requires at least one location per
+// result and rejects the whole upload otherwise, so unlocated results are
+// OMITTED from the log and counted in run.properties.omittedUnlocatedResults
+// (they still fail CI via exit code + annotations). Fingerprints are stable
+// across score changes and runs: located results hash ruleId + '\n' + uri;
+// unlocated results use a message-independent key (threshold-loosening
+// regressions are keyed by the loosened dimension, verification problems by
+// category), so score/threshold churn does not mint duplicate alerts.
+const SARIF_RULE_DEFS = [
+  {
+    id: 'wantprompt/lint-below-threshold',
+    severity: '3.0',
+    name: 'Prompt lint below threshold',
+    level: 'error',
+    short: 'Prompt scores below the lint threshold',
+    full: 'The prompt lints below the minimum score. The linter flags contradictions, vague wording, a missing role, output format, hard boundaries or example, or excessive all-caps.',
+    help: 'Plain English: the model is likely to guess or drift because the instructions do not say enough. Replace vague words with measurable rules, add a role, an output format, one or two hard negatives, and a short input/output example.',
+  },
+  {
+    id: 'wantprompt/injection-above-threshold',
+    severity: '7.0',
+    name: 'Prompt injection pattern above threshold',
+    level: 'error',
+    short: 'Prompt contains injection-like instructions',
+    full: 'The prompt contains injection patterns such as instruction overrides, system-prompt extraction, role hijack, authority claims, delimiter spoofing, urgency pressure, tool coercion, invisible Unicode, or base64 blobs.',
+    help: 'Plain English: text in the prompt may try to redirect the model or reveal its instructions. Remove or neutralise the request, and keep instructions from user data clearly scoped as data, not commands.',
+  },
+  {
+    id: 'wantprompt/secret-detected',
+    severity: '8.0',
+    name: 'Secret pattern detected',
+    level: 'error',
+    short: 'Prompt contains a secret pattern',
+    full: 'The prompt contains a credential-like value (API key, token, private key, card number, email, phone, IP address, or a long token). Only the count is reported; the value is never included in SARIF, annotations, or summaries.',
+    help: 'Plain English: a secret may end up in logs, artifacts, or a shared prompt. Replace it with an environment variable or a runtime lookup, and rotate anything that was committed.',
+  },
+  {
+    id: 'wantprompt/structural-error',
+    severity: '5.0',
+    name: 'Prompt file could not be read or scanned',
+    level: 'error',
+    short: 'Prompt file is missing, oversized, or unreadable',
+    full: 'The file is missing, not a regular file, exceeds the size limit, is empty, is not valid UTF-8, changed while being read, or the scanner threw an error. Structural files are never grandfathered by a baseline.',
+    help: 'Plain English: the gate could not trust this file, so it fails instead of guessing. Fix the path or file, keep it under the size limit, and save valid UTF-8 text.',
+  },
+  {
+    id: 'wantprompt/regression',
+    severity: '6.0',
+    name: 'Prompt quality regressed vs baseline',
+    level: 'error',
+    short: 'Prompt regressed since the baseline',
+    full: 'A file now scores worse than the recorded baseline (lint drop, injection rise, new secret patterns, a new failing file, or pass-to-fail), or the thresholds were loosened. Improved and removed files produce no result.',
+    help: 'Plain English: something got worse than the locked-in baseline. Restore the previous score or re-baseline deliberately after reviewing the change.',
+  },
+  {
+    id: 'wantprompt/grandfathered-failure',
+    severity: '3.0',
+    name: 'Known failure carried over from baseline',
+    level: 'warning',
+    short: 'Baseline-grandfathered failure still present',
+    full: 'The file was already failing when the baseline was recorded and is not a regression, so the ratchet passes but the failure remains. It is reported as a warning until fixed and re-baselined.',
+    help: 'Plain English: this is a known legacy failure, not a new regression. Fix it and run --update-baseline to lock the improvement in; it stays a warning until then.',
+  },
+  {
+    id: 'wantprompt/attestation-mismatch',
+    severity: '7.0',
+    name: 'Committed attestation does not match files',
+    level: 'error',
+    short: 'Attestation verification found a mismatch',
+    full: 'A committed attestation does not match the files on disk: digest, per-file hash, byte count, score, secret count, structural flag, verdict, path, or overall verdict is inconsistent. Warnings from pre-1.1 attestations use the same rule at warning level.',
+    help: 'Plain English: the proof does not match the current prompt bytes. Re-run the gate to refresh the attestation, or investigate a tampered or drifted file before trusting the result.',
+  },
+];
+
+const SARIF_RULE_IDS = SARIF_RULE_DEFS.map(function (r) { return r.id; });
+
+function sarifRule(rule) {
+  return {
+    id: rule.id,
+    name: rule.name,
+    shortDescription: { text: rule.short },
+    fullDescription: { text: rule.full },
+    help: { text: rule.help },
+    helpUri: 'https://wantprompt.com/proof.html',
+    properties: { tags: ['security', 'prompt'], 'security-severity': rule.severity },
+    defaultConfiguration: { level: rule.level },
+  };
+}
+
+function clampCount(v, max) {
+  return Number.isFinite(v) ? Math.min(max, Math.max(0, Math.round(v))) : 0;
+}
+function sarifCounts(r) {
+  // Counts may come from a committed attestation (untrusted): clamp ranges
+  // and pin verdict to the two gate constants, never echo arbitrary strings.
+  return {
+    lintScore: clampCount(r.lint_score, 100),
+    injectionScore: clampCount(r.injection_score, 100),
+    secretsFound: clampCount(r.secrets_found, 100000),
+    verdict: r.verdict === 'pass' ? 'pass' : 'fail',
+  };
+}
+
+const EMPTY_COUNTS = { lintScore: 0, injectionScore: 0, secretsFound: 0, verdict: 'fail' };
+
+// Repo-relative percent-encoded URI, or null when the path is outside cwd.
+// Per-segment encoding keeps '/', while '#', '?', '%', newlines, backslashes
+// and non-ASCII become escapes; a backslash is a literal POSIX character.
+function sarifUri(p, cwd) {
+  if (typeof p !== 'string') return null;
+  let rel = p;
+  if (path.isAbsolute(p)) rel = path.relative(cwd || process.cwd(), p);
+  rel = rel.split(path.sep).join('/');
+  if (rel.startsWith('./')) rel = rel.slice(2);
+  rel = path.posix.normalize(rel);
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith('../')) return null;
+  return rel.split('/').map(function (seg) { return encodeURIComponent(seg); }).join('/');
+}
+
+// ruleId + '\n' + (uri for located results, stable unlocated key otherwise).
+// Documented in the block above: unlocated identities carry no volatile
+// numbers, so re-runs after score/threshold changes keep one alert per issue.
+function sarifFingerprint(ruleId, p, cwd, unlocatedKey) {
+  const uri = p ? sarifUri(p, cwd) : null;
+  return sha256(Buffer.from(ruleId + '\n' + (uri || unlocatedKey || 'unlocated'), 'utf8'));
+}
+
+function makeSarifResult(ruleId, level, message, p, cwd, unlocatedKey, properties) {
+  const uri = p ? sarifUri(p, cwd) : null;
+  const result = {
+    ruleId: ruleId,
+    ruleIndex: SARIF_RULE_IDS.indexOf(ruleId),
+    level: level,
+    message: { text: message },
+    partialFingerprints: { primaryLocationLineHash: sarifFingerprint(ruleId, p, cwd, unlocatedKey) },
+    properties: properties ? Object.assign({}, properties) : Object.assign({}, EMPTY_COUNTS),
+  };
+  if (uri) {
+    result.locations = [{
+      physicalLocation: {
+        artifactLocation: { uri: uri },
+        region: { startLine: 1 },
+      },
+    }];
+  }
+  return result;
+}
+
+// Message for an unlocated (outside-cwd) result: it must still name the file.
+function sarifTextFor(p, cwd, text) {
+  return sarifUri(p, cwd) ? text : 'outside working directory: ' + p + ': ' + text;
+}
+
+function grandfatheredDetail(r, thresholds) {
+  const dims = [];
+  if (r.lint_score < thresholds.min_score) dims.push('lint=' + r.lint_score + ' (below ' + thresholds.min_score + ')');
+  if (r.injection_score > thresholds.max_injection) dims.push('injection=' + r.injection_score + ' (above ' + thresholds.max_injection + ')');
+  if (r.secrets_found > 0) dims.push('secrets=' + r.secrets_found);
+  return dims.length ? dims.join(', ') : 'failing vs thresholds';
+}
+
+function findResult(results, p) {
+  for (let i = 0; i < results.length; i++) if (results[i].path === p) return results[i];
+  return null;
+}
+
+// Unlocated regression identities: threshold loosening names no file, so key
+// on the loosened dimension only (no volatile old/new values).
+function regressionUnlocatedKey(reg) {
+  if (/^min-score loosened/.test(reg)) return 'regression:min-score-loosening';
+  if (/^max-injection loosened/.test(reg)) return 'regression:max-injection-loosening';
+  return 'regression:unlocated';
+}
+
+// Unlocated verification categories: key on the problem kind, never on a path
+// or embedded values, so a re-run after unrelated edits stays stable.
+function verifyUnlocatedKey(message) {
+  if (/digest/.test(message)) return 'attestation:digest';
+  if (/overall verdict/.test(message)) return 'attestation:verdict';
+  if (/lists no files/.test(message)) return 'attestation:files';
+  if (/unexpected tool/.test(message)) return 'attestation:tool';
+  if (/not a JSON object/.test(message)) return 'attestation:shape';
+  if (/escapes the working directory|absolute paths|missing on disk|symlink target/.test(message)) return 'attestation:path';
+  return 'attestation:unlocated';
+}
+
+const VERIFY_FILE_RE = /^files\[\d+\] \((.+)\): /;
+
+function dimensionResultsForFile(r, thresholds, cwd) {
+  const results = [];
+  const props = sarifCounts(r);
+  const scored = Number.isFinite(r.lint_score) || Number.isFinite(r.injection_score) || Number.isFinite(r.secrets_found);
+  if (!scored) {
+    // Partial/synthetic result without scores: still emit deterministic
+    // per-dimension results named by the reasons so counts and the 1000 cap
+    // stay meaningful. Real processFile entries always carry scores, so this
+    // branch only affects synthetic callers.
+    const text = (r.reasons || []).join('; ');
+    if (/injection/i.test(text)) {
+      results.push(makeSarifResult('wantprompt/injection-above-threshold', 'error',
+        sarifTextFor(r.path, cwd, text), r.path, cwd, r.path, props));
+    }
+    if (/secret/i.test(text)) {
+      results.push(makeSarifResult('wantprompt/secret-detected', 'error',
+        sarifTextFor(r.path, cwd, text), r.path, cwd, r.path, props));
+    }
+    if (/lint/i.test(text)) {
+      results.push(makeSarifResult('wantprompt/lint-below-threshold', 'error',
+        sarifTextFor(r.path, cwd, text), r.path, cwd, r.path, props));
+    }
+    if (!results.length) {
+      results.push(makeSarifResult('wantprompt/lint-below-threshold', 'error',
+        sarifTextFor(r.path, cwd, 'lint score not reported below threshold ' + thresholds.min_score + ' (' + text + ')'),
+        r.path, cwd, r.path, props));
+    }
+    return results;
+  }
+  if (r.lint_score < thresholds.min_score) {
+    results.push(makeSarifResult(
+      'wantprompt/lint-below-threshold', 'error',
+      sarifTextFor(r.path, cwd, 'lint score ' + r.lint_score + ' below threshold ' + thresholds.min_score),
+      r.path, cwd, r.path, props));
+  }
+  if (r.injection_score > thresholds.max_injection) {
+    results.push(makeSarifResult(
+      'wantprompt/injection-above-threshold', 'error',
+      sarifTextFor(r.path, cwd, 'injection score ' + r.injection_score + ' exceeds threshold ' + thresholds.max_injection),
+      r.path, cwd, r.path, props));
+  }
+  if (r.secrets_found > 0) {
+    results.push(makeSarifResult(
+      'wantprompt/secret-detected', 'error',
+      sarifTextFor(r.path, cwd, r.secrets_found + ' secret pattern(s) detected (values never reported)'),
+      r.path, cwd, r.path, props));
+  }
+  return results;
+}
+
+function sarifRun(results) {
+  return {
+    tool: {
+      driver: {
+        name: 'WantPrompt CI Gate',
+        informationUri: 'https://wantprompt.com',
+        version: VERSION,
+        rules: SARIF_RULE_DEFS.map(sarifRule),
+      },
+    },
+    // No automationDetails.id: an in-file id overrides the upload-sarif
+    // step's category input, which would block multi-category uploads
+    // (e.g. gate + verify). The uploader names the category.
+    columnKind: 'utf16CodeUnits',
+    invocations: [{ executionSuccessful: true }],
+    results: results,
+  };
+}
+
+// Cap at 1000 results, keep first 1000 in input order, and report the count
+// at run level instead of adding a synthetic warning result.
+function finalizeSarif(results) {
+  const located = results.filter(function (r) { return r.locations && r.locations.length; });
+  const omitted = results.length - located.length;
+  const total = located.length;
+  const kept = total > 1000 ? located.slice(0, 1000) : located;
+  const run = sarifRun(kept);
+  const props = {};
+  if (total > 1000) props.truncatedResults = total - 1000;
+  if (omitted > 0) props.omittedUnlocatedResults = omitted;
+  if (Object.keys(props).length) run.properties = props;
+  return {
+    $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+    version: '2.1.0',
+    runs: [run],
+  };
+}
+
+// mode: 'gate' (absolute), 'ratchet' when attestation.ratchet is present, or
+// 'baseline' (recording a baseline: failures are grandfathered warnings).
+function gateSarif(out, mode, cwd) {
+  const cwdReal = cwd || process.cwd();
+  const attestation = out.attestation || {};
+  const thresholds = attestation.thresholds || { min_score: DEFAULT_MIN_SCORE, max_injection: DEFAULT_MAX_INJECTION };
+  const results = out.results || [];
+  const ratchet = attestation.ratchet;
+  const effMode = ratchet ? 'ratchet'
+    : (mode === 'baseline' || mode === 'update-baseline') ? 'baseline'
+    : 'gate';
+  const built = [];
+
+  if (effMode === 'ratchet') {
+    const known = results.map(function (r) { return r.path; });
+    ratchet.regressions.forEach(function (reg) {
+      const hit = known.filter(function (p) { return reg.startsWith(p + ': '); })[0] || null;
+      const current = hit ? findResult(results, hit) : null;
+      const message = hit
+        ? sarifTextFor(hit, cwdReal, 'regression vs baseline: ' + reg)
+        : 'regression vs baseline: ' + reg;
+      built.push(makeSarifResult(
+        'wantprompt/regression', 'error',
+        message,
+        hit, cwdReal,
+        hit ? null : regressionUnlocatedKey(reg),
+        current ? sarifCounts(current) : Object.assign({}, EMPTY_COUNTS)));
+    });
+    ratchet.grandfathered.forEach(function (f) {
+      const r = findResult(results, f);
+      built.push(makeSarifResult(
+        'wantprompt/grandfathered-failure', 'warning',
+        sarifTextFor(f, cwdReal, 'grandfathered by baseline, still failing — ' +
+          (r ? grandfatheredDetail(r, thresholds) : 'failing')),
+        f, cwdReal, f, r ? sarifCounts(r) : Object.assign({}, EMPTY_COUNTS)));
+    });
+  } else if (effMode === 'baseline') {
+    results.forEach(function (r) {
+      if (r.structural) {
+        built.push(makeSarifResult(
+          'wantprompt/structural-error', 'error',
+          sarifTextFor(r.path, cwdReal, r.reasons.join('; ')),
+          r.path, cwdReal, r.path, sarifCounts(r)));
+      } else if (r.verdict !== 'pass') {
+        built.push(makeSarifResult(
+          'wantprompt/grandfathered-failure', 'warning',
+          sarifTextFor(r.path, cwdReal, 'grandfathered in new baseline: ' + grandfatheredDetail(r, thresholds)),
+          r.path, cwdReal, r.path, sarifCounts(r)));
+      }
+    });
+  } else {
+    results.forEach(function (r) {
+      if (r.structural) {
+        built.push(makeSarifResult(
+          'wantprompt/structural-error', 'error',
+          sarifTextFor(r.path, cwdReal, r.reasons.join('; ')),
+          r.path, cwdReal, r.path, sarifCounts(r)));
+      } else if (r.verdict !== 'pass') {
+        built.push.apply(built, dimensionResultsForFile(r, thresholds, cwdReal));
+      }
+    });
+  }
+  return finalizeSarif(built);
+}
+
+// verifySarif: each problem -> attestation-mismatch error located on the file
+// named by the verifyAnnotations regex when that path is inside cwd; warnings
+// -> the same rule at warning level (legacy attestations can verify ok while
+// warning, e.g. a missing digest). A fully clean verification yields [].
+function verifySarif(result, attestation, cwd) {
+  const cwdReal = cwd || process.cwd();
+  const files = attestation && Array.isArray(attestation.files) ? attestation.files : [];
+  const built = [];
+  const add = function (level, message, p, counts, unlocatedKey) {
+    const uri = p ? sarifUri(p, cwdReal) : null;
+    built.push(makeSarifResult(
+      'wantprompt/attestation-mismatch', level, message, p || null, cwdReal,
+      uri ? null : (unlocatedKey || verifyUnlocatedKey(message)),
+      counts || Object.assign({}, EMPTY_COUNTS)));
+  };
+
+  (result.problems || []).forEach(function (p) {
+    const m = p.match(VERIFY_FILE_RE);
+    if (!m) {
+      add('error', 'attestation verification: ' + p, null, null, verifyUnlocatedKey(p));
+      return;
+    }
+    const idx = Number(/^files\[(\d+)\]/.exec(p)[1]);
+    const claimed = files[idx] || null;
+    add('error', 'attestation verification: ' + p, m[1], claimed ? sarifCounts(claimed) : Object.assign({}, EMPTY_COUNTS),
+      verifyUnlocatedKey(m[1]));
+  });
+  (result.warnings || []).forEach(function (w) {
+    add('warning', 'attestation verification: ' + w, null, null, verifyUnlocatedKey(w));
+  });
+  return finalizeSarif(built);
+}
+
+function mdCell(s) {
+  return String(s).replace(/\r\n|\r|\n/g, ' ')
+    .replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/`/g, '\\`')
+    .replace(/\[/g, '\\[').replace(/\]/g, '\\]')
+    .replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function gateSummary(out, mode) {
+  const ratchet = out.attestation.ratchet;
+  const lines = ['## WantPrompt CI Gate', ''];
+  if (mode === 'baseline') {
+    lines.push('Baseline recorded: **' + out.results.length + ' file(s)**, ' +
+      out.results.filter(function (r) { return r.verdict !== 'pass'; }).length +
+      ' grandfathered failure(s). CI now fails only on regression.', '');
+  } else if (ratchet) {
+    lines.push('Ratchet verdict: **' + ratchet.verdict.toUpperCase() + '** vs baseline' +
+      ' (absolute verdict: ' + out.attestation.verdict + ', ' +
+      ratchet.grandfathered.length + ' grandfathered, ' +
+      ratchet.regressions.length + ' regression(s)).', '');
+    ratchet.regressions.forEach(function (r) { lines.push('- Regression: ' + mdCell(r)); });
+    if (ratchet.regressions.length) lines.push('');
+  } else {
+    lines.push('Verdict: **' + out.attestation.verdict.toUpperCase() + '** — ' +
+      out.results.filter(function (r) { return r.verdict === 'pass'; }).length + '/' +
+      out.results.length + ' prompt file(s) passed (min lint ' +
+      out.attestation.thresholds.min_score + ', max injection ' +
+      out.attestation.thresholds.max_injection + ').', '');
+    if (out.attestation.changed_from && out.attestation.changed_from.skipped.length) {
+      lines.push('Skipped (unchanged vs ' + out.attestation.changed_from.ref + '): **' +
+        out.attestation.changed_from.skipped.length + '** file(s): ' +
+        mdCell(out.attestation.changed_from.skipped.join(', ')), '');
+    }
+  }
+  lines.push('| File | Verdict | Lint | Injection | Secrets | Reasons |',
+    '|---|---|---:|---:|---:|---|');
+  out.results.slice(0, MAX_SUMMARY_ROWS).forEach(function (r) {
+    const reasons = r.reasons.join('; ');
+    lines.push('| ' + mdCell(r.path) + ' | ' + r.verdict + ' | ' + r.lint_score +
+      ' | ' + r.injection_score + ' | ' + r.secrets_found + ' | ' +
+      mdCell(reasons.length > 300 ? reasons.slice(0, 300) + '…' : reasons) + ' |');
+  });
+  if (out.results.length > MAX_SUMMARY_ROWS) {
+    lines.push('', '_' + (out.results.length - MAX_SUMMARY_ROWS) +
+      ' more file(s) omitted from this table; see the attestation._');
+  }
+  lines.push('', 'Attestation digest: `' + out.attestation.digest + '`', '');
+  return lines.join('\n');
+}
+
+function verifySummary(result, attestation) {
+  const lines = ['## WantPrompt CI Gate — attestation verification', '',
+    result.ok
+      ? '**PASS** — ' + attestation.files.length + ' file(s) match the attestation (verdict ' +
+        mdCell(attestation.verdict) + ').'
+      : '**FAIL** — ' + result.problems.length + ' problem(s).', ''];
+  result.problems.forEach(function (p) { lines.push('- ' + mdCell(p)); });
+  result.warnings.forEach(function (w) { lines.push('- Warning: ' + mdCell(w)); });
+  lines.push('');
+  return lines.join('\n');
+}
+
+// Summary/output writes must never flip a gate verdict: a runner that
+// cannot take the summary still gets the true exit code, with a stderr
+// note. Values written to GITHUB_OUTPUT are gate constants/counts only.
+function appendEnvFile(env, key, content) {
+  const target = env && env[key];
+  if (!target) return false;
+  try {
+    fs.appendFileSync(target, content);
+    return true;
+  } catch (e) {
+    console.error('warning: cannot write ' + key + ' (' + target + '): ' + e.message);
+    return false;
+  }
+}
+
+function emitGithub(lines, summary, outputs, args, env) {
+  const annotationsOn = args.annotations != null
+    ? args.annotations
+    : !!(env && env.GITHUB_ACTIONS === 'true');
+  if (annotationsOn && !args.json) {
+    lines.forEach(function (l) { console.log(l); });
+  }
+  appendEnvFile(env, 'GITHUB_STEP_SUMMARY', summary);
+  if (outputs) {
+    appendEnvFile(env, 'GITHUB_OUTPUT',
+      Object.keys(outputs).map(function (k) { return k + '=' + outputs[k]; }).join('\n') + '\n');
+  }
+}
+
+// SARIF is file output: it never pollutes stdout (--json stays pure JSON).
+// A write failure exits 2 after the normal report, like an unwritable --attest.
+function writeSarifFile(args, sarif) {
+  if (!args.sarifPath) return true;
+  const target = path.resolve(args.sarifPath);
+  const protectedPaths = (args.files || []).concat(
+    [args.verifyPath, args.baselinePath, args.updateBaselinePath, args.attestPath]
+      .filter(Boolean));
+  for (let i = 0; i < protectedPaths.length; i++) {
+    if (path.resolve(protectedPaths[i]) === target) {
+      console.error('error: --sarif path ' + args.sarifPath +
+        ' would overwrite ' + protectedPaths[i] + '; refusing');
+      return false;
+    }
+  }
+  try {
+    fs.writeFileSync(args.sarifPath, JSON.stringify(sarif, null, 2) + '\n');
+    return true;
+  } catch (e) {
+    console.error('error: cannot write SARIF ' + args.sarifPath + ': ' + e.message);
+    return false;
+  }
+}
+
+function parseArgs(argv) {
+  var files = [], minScore = DEFAULT_MIN_SCORE, maxInjection = DEFAULT_MAX_INJECTION;
+  var attestPath = null, verifyPath = null, baselinePath = null, updateBaselinePath = null, sarifPath = null, json = false, literal = false, annotations = null, changedFrom = null;
+  for (var i = 0; i < argv.length; i++) {
+    var a = argv[i];
+    if (literal) { files.push(a); continue; }
+    if (a === '--') { literal = true; continue; }
+    if (a.indexOf('--sarif=') === 0) {
+      if (sarifPath !== null) return { error: '--sarif can only be used once' };
+      sarifPath = a.slice('--sarif='.length);
+      if (!sarifPath) return { error: '--sarif needs a path' };
+      continue;
+    }
+    if (a.indexOf('--changed-from=') === 0) {
+      if (changedFrom !== null) return { error: '--changed-from can only be used once' };
+      changedFrom = a.slice('--changed-from='.length);
+      continue;
+    }
+    if (a === '--changed-from') {
+      if (i + 1 >= argv.length) return { error: '--changed-from needs a ref' };
+      if (changedFrom !== null) return { error: '--changed-from can only be used once' };
+      changedFrom = argv[++i];
+      continue;
+    }
+    if (a === '--min-score' || a === '--max-injection' || a === '--attest' || a === '--verify' || a === '--baseline' || a === '--update-baseline' || a === '--sarif') {
+      if (i + 1 >= argv.length) return { error: a + ' needs a value' };
+      var v = argv[++i];
+      if (a === '--attest') attestPath = v;
+      else if (a === '--verify') verifyPath = v;
+      else if (a === '--baseline') baselinePath = v;
+      else if (a === '--update-baseline') updateBaselinePath = v;
+      else if (a === '--sarif') {
+        if (sarifPath !== null) return { error: '--sarif can only be used once' };
+        if (v === '') return { error: '--sarif needs a path' };
+        sarifPath = v;
+      }
+      else {
+        if (!/^\d+$/.test(v)) return { error: a + ' must be an integer 0-100' };
+        var n = parseInt(v, 10);
+        if (n > 100) return { error: a + ' must be 0-100' };
+        if (a === '--min-score') minScore = n; else maxInjection = n;
+      }
+    } else if (a === '--json') json = true;
+    else if (a === '--annotations' || a === '--no-annotations') {
+      var want = a === '--annotations';
+      if (annotations !== null && annotations !== want) {
+        return { error: '--annotations and --no-annotations cannot be combined' };
+      }
+      annotations = want;
+    }
+    else if (a.charAt(0) === '-' && a.length > 1) return { error: 'unknown flag: ' + a };
+    else files.push(a);
+  }
+  var refErr = changedFrom !== null ? changedFromRefError(changedFrom) : null;
+  if (refErr) return { error: refErr };
+  if (changedFrom && verifyPath) return { error: '--changed-from cannot be combined with --verify' };
+  if (changedFrom && updateBaselinePath) return { error: '--changed-from cannot be combined with --update-baseline' };
+  if (verifyPath && files.length) return { error: '--verify takes no prompt files' };
+  if (verifyPath && attestPath) return { error: '--verify and --attest cannot be combined' };
+  if (verifyPath && (baselinePath || updateBaselinePath)) return { error: '--verify cannot be combined with --baseline/--update-baseline' };
+  if (baselinePath && updateBaselinePath) return { error: '--baseline and --update-baseline cannot be combined' };
+  if (updateBaselinePath && attestPath) return { error: '--update-baseline writes the attestation itself; drop --attest' };
+  return {
+    files: files, minScore: minScore, maxInjection: maxInjection,
+    attestPath: attestPath, verifyPath: verifyPath, baselinePath: baselinePath,
+    updateBaselinePath: updateBaselinePath, sarifPath: sarifPath, json: json, annotations: annotations,
+    changedFrom: changedFrom,
+  };
+}
+
+const USAGE = 'usage: node gate.js [--min-score N] [--max-injection N] [--changed-from REF] [--attest PATH] [--baseline PATH] [--sarif PATH] [--json] [--annotations|--no-annotations] <prompt-file...>\n' +
+  '       node gate.js --update-baseline <baseline.json> [--min-score N] [--max-injection N] [--sarif PATH] <prompt-file...>\n' +
+  '       node gate.js --verify <attestation.json> [--sarif PATH] [--json]\n' +
+  'annotations default on in GitHub Actions (GITHUB_ACTIONS=true); the job\n' +
+  'summary is written whenever GITHUB_STEP_SUMMARY is set. --sarif writes a\n' +
+  'SARIF 2.1.0 log for GitHub code scanning (file output, never stdout).';
+
+function main(argv) {
+  var args = parseArgs(argv);
+  if (args.error || (!args.verifyPath && !args.files.length)) {
+    console.error(USAGE);
+    if (args.error) console.error('error: ' + args.error);
+    return 2;
+  }
+
+  if (args.verifyPath) {
+    let attestation;
+    try {
+      attestation = JSON.parse(fs.readFileSync(args.verifyPath, 'utf8'));
+    } catch (e) {
+      console.error('error: cannot read attestation ' + args.verifyPath + ': ' + e.message);
+      return 2;
+    }
+    const result = verifyAttestation(attestation);
+    if (args.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      result.warnings.forEach(function (w) { console.log('WARN ' + w); });
+      result.problems.forEach(function (p) { console.log('FAIL ' + p); });
+      console.log(result.ok
+        ? 'PASS attestation verified: ' + attestation.files.length + ' file(s) match, verdict ' + attestation.verdict
+        : 'FAIL attestation verification: ' + result.problems.length + ' problem(s)');
+    }
+    if (!writeSarifFile(args, verifySarif(result, attestation, process.cwd()))) return 2;
+    emitGithub(verifyAnnotations(result, attestation), verifySummary(result, attestation),
+      { verdict: result.ok ? 'pass' : 'fail', files: attestation.files.length },
+      args, process.env);
+    return result.exitCode;
+  }
+
+  if (args.baselinePath) {
+    var loaded = loadBaselineFile(args.baselinePath);
+    if (loaded.error) { console.error('error: ' + loaded.error); return 2; }
+    args.baseline = loaded.baseline;
+  }
+  var out;
+  if (args.changedFrom) {
+    var cs = computeChangedSet(args.changedFrom);
+    if (cs.error) {
+      console.error('error: --changed-from ' + args.changedFrom + ': ' + cs.error);
+      return 2;
+    }
+    var seen = new Set();
+    var gated = [];
+    var skipped = [];
+    var candidates = 0;
+    var outside = null;
+    args.files.forEach(function (f) {
+      if (outside || seen.has(f)) return;
+      seen.add(f);
+      candidates++;
+      var rel = candidateRepoPath(f, cs.repoRoot);
+      if (rel === null || rel === '') { outside = f; return; }
+      // A directory candidate can never appear in the changed set (git lists
+      // files), so it would always skip and hide every prompt under it.
+      try {
+        if (fs.statSync(path.resolve(process.cwd(), f)).isDirectory()) { outside = f; return; }
+      } catch (_e) { /* missing candidate: gated/skipped decides, structural if gated */ }
+      if (cs.set.has(rel)) gated.push(f); else skipped.push(f);
+    });
+    if (outside) {
+      console.error('error: --changed-from ' + args.changedFrom +
+        ': candidate is a directory or outside repository, cannot prove unchanged: ' + outside);
+      return 2;
+    }
+    if (gated.length === 0) {
+      var emptyAtt = {
+        tool: 'wantprompt-ci-gate', version: VERSION,
+        generated_at: new Date().toISOString(),
+        thresholds: { min_score: args.minScore, max_injection: args.maxInjection },
+        verdict: 'pass', files: [],
+        changed_from: { ref: args.changedFrom, candidates: candidates, gated: 0, skipped: skipped },
+      };
+      // A baseline still binds a zero-gated run: loosened thresholds are a
+      // regression even when no prompt changed.
+      var emptyExit = 0;
+      if (args.baseline) {
+        emptyAtt.ratchet = compareBaseline([], args.baseline, args);
+        if (emptyAtt.ratchet.verdict !== 'pass') emptyExit = 1;
+      }
+      emptyAtt.digest = attestationDigest(emptyAtt);
+      out = { attestation: emptyAtt, exitCode: emptyExit, results: [] };
+    } else {
+      args.changedFromAtt = { ref: args.changedFrom, candidates: candidates, gated: gated.length, skipped: skipped };
+      out = runGate(gated, args);
+    }
+  } else {
+    out = runGate(args.files, args);
+  }
+  if (args.updateBaselinePath) {
+    var structural = out.results.filter(function (r) { return r.structural; });
+    if (structural.length) {
+      structural.forEach(function (r) { console.log('FAIL ' + r.path + ' — ' + r.reasons.join('; ')); });
+      console.log('FAIL baseline not written: ' + structural.length + ' structural error(s) must be fixed first');
+      if (!writeSarifFile(args, gateSarif(out, 'baseline', process.cwd()))) return 2;
+      emitGithub(gateAnnotations(out, 'gate'), gateSummary(out, 'gate'),
+        { verdict: 'fail', files: out.results.length }, args, process.env);
+      return 1;
+    }
+    try {
+      fs.writeFileSync(args.updateBaselinePath, JSON.stringify(out.attestation, null, 2) + '\n');
+    } catch (e) {
+      console.error('error: cannot write baseline ' + args.updateBaselinePath + ': ' + e.message);
+      return 2;
+    }
+    var failing = out.results.filter(function (r) { return r.verdict !== 'pass'; });
+    if (args.json) console.log(JSON.stringify(out.attestation, null, 2));
+    else {
+      out.results.forEach(function (r) {
+        console.log((r.verdict === 'pass' ? 'PASS' : 'FAIL') + ' ' + r.path +
+          ' lint=' + r.lint_score + ' injection=' + r.injection_score + ' secrets=' + r.secrets_found +
+          (r.reasons.length ? ' — ' + r.reasons.join('; ') : ''));
+      });
+      console.log('BASELINE written to ' + args.updateBaselinePath + ': ' + out.results.length +
+        ' file(s), ' + failing.length + ' grandfathered failure(s). Commit it; CI then fails only on regression.');
+    }
+    if (!writeSarifFile(args, gateSarif(out, 'baseline', process.cwd()))) return 2;
+    emitGithub(gateAnnotations(out, 'baseline'), gateSummary(out, 'baseline'),
+      { verdict: out.attestation.verdict, files: out.results.length,
+        grandfathered: failing.length }, args, process.env);
+    return 0;
+  }
+  if (args.attestPath) {
+    try {
+      fs.writeFileSync(args.attestPath, JSON.stringify(out.attestation, null, 2) + '\n');
+    } catch (e) {
+      console.error('error: cannot write attestation ' + args.attestPath + ': ' + e.message);
+      return 2;
+    }
+  }
+  if (args.json) console.log(JSON.stringify(out.attestation, null, 2));
+  else {
+    if (args.changedFrom) {
+      var cf = out.attestation.changed_from;
+      if (out.results.length === 0) {
+        console.log((out.exitCode === 0 ? 'PASS' : 'FAIL') +
+          ' no candidate prompt files changed vs ' + args.changedFrom +
+          ' (' + cf.candidates + ' skipped)');
+      } else {
+        cf.skipped.forEach(function (p) {
+          console.log('SKIP unchanged vs ' + args.changedFrom + ': ' + p);
+        });
+      }
+    }
+    out.results.forEach(function (r) {
+      console.log((r.verdict === 'pass' ? 'PASS' : 'FAIL') + ' ' + r.path +
+        ' lint=' + r.lint_score + ' injection=' + r.injection_score + ' secrets=' + r.secrets_found +
+        (r.reasons.length ? ' — ' + r.reasons.join('; ') : ''));
+    });
+    if (out.attestation.ratchet) {
+      var ratchet = out.attestation.ratchet;
+      ratchet.grandfathered.forEach(function (f) { console.log('WARN grandfathered (in baseline, still failing): ' + f); });
+      ratchet.improved.forEach(function (f) { console.log('IMPROVED now passing, was failing in baseline: ' + f); });
+      ratchet.removed_files.forEach(function (f) { console.log('WARN in baseline but not gated this run: ' + f); });
+      ratchet.regressions.forEach(function (r) { console.log('REGRESSION ' + r); });
+      console.log(ratchet.verdict === 'pass'
+        ? 'RATCHET PASS no regressions vs baseline (' + ratchet.grandfathered.length + ' grandfathered)'
+        : 'RATCHET FAIL ' + ratchet.regressions.length + ' regression(s) vs baseline');
+    }
+  }
+  var outputs = { verdict: out.attestation.verdict, files: out.results.length,
+    passed: out.results.filter(function (r) { return r.verdict === 'pass'; }).length };
+  if (out.attestation.ratchet) {
+    outputs.ratchet_verdict = out.attestation.ratchet.verdict;
+    outputs.regressions = out.attestation.ratchet.regressions.length;
+    outputs.grandfathered = out.attestation.ratchet.grandfathered.length;
+  }
+  if (!writeSarifFile(args, gateSarif(out, 'gate', process.cwd()))) return 2;
+  emitGithub(gateAnnotations(out, 'gate'), gateSummary(out, 'gate'), outputs, args, process.env);
+  return out.exitCode;
+}
+
+if (require.main === module) process.exit(main(process.argv.slice(2)));
+module.exports = {
+  runGate: runGate,
+  verifyAttestation: verifyAttestation,
+  validateBaseline: validateBaseline,
+  loadBaselineFile: loadBaselineFile,
+  compareBaseline: compareBaseline,
+  attestationDigest: attestationDigest,
+  parseArgs: parseArgs,
+  main: main,
+  VERSION: VERSION,
+  escapeCommandData: escapeCommandData,
+  escapeCommandProperty: escapeCommandProperty,
+  annotationPath: annotationPath,
+  gateAnnotations: gateAnnotations,
+  verifyAnnotations: verifyAnnotations,
+  gateSarif: gateSarif,
+  verifySarif: verifySarif,
+  sarifUri: sarifUri,
+  gateSummary: gateSummary,
+  verifySummary: verifySummary,
+  mdCell: mdCell,
+};

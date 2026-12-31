@@ -1,0 +1,198 @@
+# WantPrompt CI Proof Gate
+
+A zero-dependency proof gate for prompt files. It fails your CI when a prompt:
+
+- lints below a score threshold (contradictions, vagueness, no role/format/boundaries/example),
+- carries prompt-injection patterns (instruction override, system extraction, role hijack, invisible unicode, base64 blobs),
+- contains a secret pattern (API keys, tokens, cards) — values are never printed or written anywhere.
+
+Every run can emit an **attestation JSON**: per-file raw-byte sha256, byte count, lint/injection scores, secret count, verdict and reasons, the thresholds used, and a **digest over the whole attestation** so any later edit is detectable. Commit it or upload it as a build artifact to prove exactly which prompt bytes passed, when, and under which thresholds.
+
+## Verify a committed attestation
+
+Anyone can re-check a committed attestation against the files on disk — no trust in the original run required. Verify recomputes the digest, every raw-byte hash, and every score under the attested thresholds, and fails on any drift or tampering:
+
+```bash
+node gate.js --verify attestation.json
+echo $?   # 0 verified, 1 mismatch/tampered, 2 unreadable attestation
+```
+
+Attestation paths must resolve inside the working directory; absolute paths, `../` escapes, and symlinks pointing outside the repo are rejected, so a crafted attestation cannot make CI hash files outside the checkout. Pre-1.1 attestations (no digest/thresholds) still verify, with warnings.
+
+## Adopting on legacy prompts (baseline ratchet)
+
+A gate that fails CI on day one never gets turned on. Record a baseline once,
+commit it, and CI then fails only on **regression** — a lint drop, an
+injection rise, new secret patterns, a new failing file, a previously passing
+file now failing, structural errors (missing/oversize/invalid UTF-8, never
+grandfathered), or loosening the thresholds the baseline was recorded under.
+Files already failing are grandfathered and reported as warnings until fixed;
+fixed files are reported as improved, so you can re-baseline to lock gains in.
+
+```bash
+node gate.js --update-baseline baseline.json prompts/*.md   # exits 0, writes baseline
+node gate.js --baseline baseline.json prompts/*.md          # exits 1 only on regression
+```
+
+The baseline must carry a valid attestation digest — a hand-edited baseline
+(edited scores, duplicate or `../` paths, no digest) is rejected, exit 2.
+`--update-baseline` refuses to write if any file has a structural error.
+The attestation verdict stays absolute; the ratchet verdict is recorded
+separately (`attestation.ratchet`) and covered by the digest.
+
+## Gate only changed files (--changed-from)
+
+In a large or legacy repo you can adopt the gate incrementally by gating only
+the candidate prompt files that changed versus a base ref, complementing the
+baseline ratchet:
+
+```bash
+node gate.js --attest attestation.json --changed-from origin/main prompts/*.md
+echo $?   # 0 pass, 1 gate failed, 2 usage/git error
+```
+
+The changed set is the union of, all with `git diff --name-status -z`:
+1. `git diff --name-status -z REF...HEAD --` (three-dot: merge-base to HEAD)
+2. `git diff --name-status -z --` (unstaged changes)
+3. `git diff --cached --name-status -z --` (staged changes)
+plus untracked files from `git ls-files --others --exclude-standard -z`.
+
+Semantics:
+- Renames/copies enter the changed set under **both** the old and the new path,
+  so a workflow still listing the old name is gated on it and fails structural
+  checks rather than skipping it.
+- A deleted candidate stays in the set, is gated, and fails with a structural
+  error (file not found).
+- Candidates that did not change are **skipped**: never gated, never reported
+  as passed. They appear in the attestation's `changed_from.skipped` list and
+  as `SKIP unchanged vs REF: path` lines in non-JSON output.
+- When no candidate changed, the run passes with `exit 0`, an empty
+  `files: []` attestation (`changed_from.gated === 0`) — this is the only
+  empty-files pass — and prints
+  `PASS no candidate prompt files changed vs REF (N skipped)`.
+- `changed_from` is covered by the attestation digest. `--verify` accepts an
+  empty `files` list only when the digest matches and `changed_from` is an
+  object with `gated === 0`, a `skipped` array, a non-empty `ref`, and a
+  `pass` verdict; every other empty-files attestation fails exactly as before.
+- REF is fail-closed validated: leading `-`, whitespace/control characters,
+  `..`, `@{`, backslash, `:`, `?`, `*`, `[` are rejected (usage error, exit 2).
+  Any git error (not a repository, bad ref, shallow or missing merge-base,
+  git missing, timeout, buffer overflow) exits 2 with `error: --changed-from ...`
+  naming the cause — the gate never falls back to gating all files or none.
+
+A typical Pull Request workflow checks out with full history and gates the
+files changed versus the base ref:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: read
+
+steps:
+  - uses: actions/checkout@v4
+    with:
+      fetch-depth: 0
+  - uses: jarrenmopar-star/wantprompt-ci-gate@v1
+    id: wp-gate
+    with:
+      files: "prompts/system.md prompts/support.md"
+      changed-from: "${{ github.event.pull_request.base.sha }}"
+      min-score: "60"
+      max-injection: "29"
+      # baseline: "baseline.json"   # optional: fail only on regression
+```
+
+`--changed-from` may be combined with `--baseline`, `--attest`, `--sarif`,
+`--json`, thresholds and annotations, but not with `--verify` or
+`--update-baseline` (a baseline must cover all files). Positional candidate
+files remain required.
+
+## GitHub Actions
+
+Gate prompts on every push:
+
+```yaml
+- uses: actions/checkout@v4
+- uses: jarrenmopar-star/wantprompt-ci-gate@v1
+  with:
+    files: "prompts/system.md prompts/support.md"
+    min-score: "60"
+    max-injection: "29"
+    # baseline: "baseline.json"   # optional: grandfather legacy failures, fail only on regression
+```
+
+Failures land where reviewers already look: each failing file gets a GitHub
+**error annotation on the PR diff**, grandfathered legacy failures get
+**warnings** (the ratchet passed — no false red), regressions get errors, and
+a per-file score table is written to the **job summary**. Step outputs
+(`verdict`, `files`, `passed`, and with a baseline `ratchet_verdict`,
+`regressions`, `grandfathered`) are available to later steps, including under
+`continue-on-error`. Silence annotations with `annotations: "false"` (the
+summary still writes). On the plain CLI, annotations turn on automatically
+when `GITHUB_ACTIONS=true`, or force them with `--annotations` /
+`--no-annotations`; `--json` stdout stays pure JSON. Filenames are escaped
+for both workflow commands and markdown, so a hostile filename cannot forge
+an annotation or break the summary table, and secret values never appear —
+counts only.
+
+Or verify the attestation you committed:
+
+```yaml
+- uses: actions/checkout@v4
+- uses: jarrenmopar-star/wantprompt-ci-gate@v1
+  with:
+    verify: "attestation.json"
+```
+
+## Code scanning (SARIF)
+
+Add `--sarif PATH` to emit a SARIF 2.1.0 log for GitHub code scanning (Security tab, PR check alerts that persist across runs and auto-close when fixed). The file is written in every mode that produces a verdict — gate, ratchet, `--update-baseline` (including structural refusal), and `--verify` — before the exit code is returned, so a failing gate still uploads. SARIF is file output only: `--json` stdout stays pure JSON. Exit codes are unchanged by a successful write; an unwritable `--sarif` path exits 2 after the normal report.
+
+```bash
+node gate.js --sarif wantprompt.sarif prompts/*.md
+echo $?   # 0 pass, 1 gate failed, 2 usage/write error
+```
+
+In a workflow, set `security-events: write` and upload with `if: always()` so failing gates still upload:
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+
+steps:
+  - uses: actions/checkout@v4
+  - uses: jarrenmopar-star/wantprompt-ci-gate@v1
+    id: wp-gate
+    with:
+      files: "prompts/system.md prompts/support.md"
+      sarif: "wantprompt.sarif"
+  - uses: github/codeql-action/upload-sarif@v3
+    if: always()
+    with:
+      sarif_file: wantprompt.sarif
+      category: wantprompt-ci-gate
+```
+
+The log has one result per (file, failing dimension): `lint-below-threshold`, `injection-above-threshold`, and `secret-detected` errors for failing files; a structural file gets one `structural-error` result; ratchet regressions get `regression` errors located on the file they name; grandfathered files get one `grandfathered-failure` warning per file (never also per-dimension errors); and `--update-baseline` records non-structural failing files as `grandfathered-failure` warnings (structural files are `structural-error` results). An all-pass run is valid SARIF with `results: []` — uploading it is what auto-closes alerts fixed since the last run. Warnings (grandfathered failures, legacy verify warnings) do not fail the upload; regressions and verification mismatches are errors. Secret results carry the count only — never the value. Untrusted filenames are percent-encoded per path segment (spaces, `#`, `?`, `%`, newlines, backslashes, non-ASCII), GitHub code scanning requires a location on every result, so results that cannot be located in the repo (paths outside the working directory, threshold-loosening regressions, legacy verify warnings) are omitted from the log and counted in `run.properties.omittedUnlocatedResults` — they still fail CI via the exit code and annotations, and no `../` or absolute URI is ever emitted. Partial fingerprints are `sha256(ruleId + "\n" + uri)`, so score changes do not duplicate alerts. The log carries no `automationDetails.id`, so the upload step's `category` names the analysis (use distinct categories to upload gate and verify results side by side). Results are capped at 1000 in deterministic input order; beyond that the run sets `properties.truncatedResults` to the number omitted. There are no timestamps, so output is deterministic.
+
+The composite Action exposes this as the optional `sarif` input (default empty = skip) and passes it only when set, in both verify and gate branches.
+
+## Plain CLI (any CI, or local)
+
+```bash
+node gate.js --attest attestation.json prompts/*.md
+echo $?   # 0 pass, 1 gate failed, 2 usage error
+```
+
+Requires Node 18+. No npm install and no other files: the checks are vendored in `checks.js` (extracted verbatim from the same code behind the WantPrompt MCP tools at https://wantprompt.com, parity-tested against the source).
+
+Hardening notes: directories, FIFOs and devices are rejected instead of crashing or hanging CI; invalid UTF-8 fails with the raw-byte hash still recorded; a file that changes mid-read fails rather than attesting bytes that no longer exist; duplicate paths are deduped; symlink entries are flagged in the attestation.
+
+## Tests
+
+```bash
+node test-gate.js   # 161 checks: pass/fail paths, secrets, oversize, raw-byte hashing, digest tamper, verify drift/escape/symlink, baseline ratchet regressions/refusals, GitHub annotations/summary escaping + hostile filenames, SARIF shape/all 7 rules/all-pass [], per-dimension results + secret counts-only, structural, hostile/nested URI encoding, outside-cwd omission, fingerprint stability, ratchet grandfathered/regression/loosening-omitted/improved, update-baseline + structural-refusal SARIF, verify mismatch/ok/unlocated-warnings-omitted, CLI fail/pass/unwritable/duplicate/JSON purity/--attest combination/--baseline ratchet, the 1000-result cap, located-only/ruleIndex/security-severity, --sarif overwrite refusal, untrusted-attestation sanitization, changed-files mode (gated/skipped partition, changed_from attestation + digest, zero-changed pass, verify empty-files exception, ref validation, rename/staged/unstaged/untracked/deleted/outside-repo, flag injection, combine rules)
+```
+
+Free tier of WantPrompt's proof/CI-gate line. Hosted attestation history and batch regression diffs are the Pro layer — see https://wantprompt.com/proof.html
