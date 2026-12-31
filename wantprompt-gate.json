@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "files": ["prompts/**/*.md"],
+  "min_score": 70,
+  "max_injection": 20,
+  "overrides": [
+    { "pattern": "prompts/system/**", "min_score": 90 }
+  ]
+}
