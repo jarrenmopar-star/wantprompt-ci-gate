@@ -48,10 +48,12 @@ inputs:
     default: ""
   max-age-days:
     description: |
-      Verify mode only: fail when the attestation generated_at is over this many days old
-      (e.g. "30" or "0.5"; exactly the limit passes, missing/impossible/future timestamps
-      fail closed), so a committed proof cannot verify forever without a fresh gate run.
-      Empty = no freshness limit. Setting it without verify is an error.
+      With verify: fail when the attestation generated_at is over this many days old, so a
+      committed proof cannot verify forever without a fresh gate run. With baseline: fail
+      the ratchet when the baseline generated_at is over this many days old, so
+      grandfathered failures cannot ride a stale baseline forever. E.g. "30" or "0.5";
+      exactly the limit passes, missing/impossible/future timestamps fail closed.
+      Empty = no freshness limit. Setting it without verify or baseline is an error.
     required: false
     default: ""
   baseline:
@@ -125,8 +127,8 @@ runs:
       run: |
         if [ "$WP_ANNOTATIONS" = "false" ]; then ann=--no-annotations; else ann=--annotations; fi
         if [ "$WP_EXPLAIN" = "true" ]; then explain=(--explain); else explain=(); fi
-        if [ -n "$WP_MAX_AGE_DAYS" ] && [ -z "$WP_VERIFY" ]; then
-          echo "error: max-age-days only applies with verify" >&2; exit 2
+        if [ -n "$WP_MAX_AGE_DAYS" ] && [ -z "$WP_VERIFY" ] && [ -z "$WP_BASELINE" ]; then
+          echo "error: max-age-days only applies with verify or baseline" >&2; exit 2
         fi
         if [ -n "$WP_VERIFY" ]; then
           if [ -n "$WP_MAX_AGE_DAYS" ]; then maxage=(--max-age-days "$WP_MAX_AGE_DAYS"); else maxage=(); fi
@@ -143,6 +145,7 @@ runs:
           if [ -n "$WP_MAX_INJECTION" ]; then args+=(--max-injection "$WP_MAX_INJECTION"); fi
           if [ -n "$WP_ATTEST" ]; then args+=(--attest "$WP_ATTEST"); fi
           if [ -n "$WP_BASELINE" ]; then args+=(--baseline "$WP_BASELINE"); fi
+          if [ -n "$WP_MAX_AGE_DAYS" ]; then args+=(--max-age-days "$WP_MAX_AGE_DAYS"); fi
           if [ -n "$WP_SARIF" ]; then args+=(--sarif "$WP_SARIF"); fi
           if [ -n "$WP_JUNIT" ]; then args+=(--junit "$WP_JUNIT"); fi
           if [ -n "$WP_CODEQUALITY" ]; then args+=(--codequality "$WP_CODEQUALITY"); fi

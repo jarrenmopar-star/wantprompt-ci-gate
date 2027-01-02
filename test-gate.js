@@ -9,7 +9,7 @@ const { runGate, verifyAttestation, attestationDigest, parseArgs, main, validate
   buildFindings, explainLines, topExplain, gateJunit, verifyJunit, junitXml,
   xmlAttr, xmlText, gateCodeQuality, verifyCodeQuality,
   codeQualityFromSarif, gateCheckstyle, verifyCheckstyle,
-  checkstyleFromSarif, explainReport, parseGeneratedAt, checkFreshness } = require('./gate.js');
+  checkstyleFromSarif, explainReport, parseGeneratedAt, checkFreshness, compareBaseline } = require('./gate.js');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wp-gate-'));
 let pass = 0, fail = 0;
 function t(name, cond) { cond ? pass++ : fail++; console.log((cond ? 'ok   ' : 'FAIL ') + name); }
@@ -1489,7 +1489,7 @@ t('explain: passing file has no bad findings and topExplain is bounded',
   topExplain(weakOut.results[0]).length <= 400);
 t('explain: structural failure has empty findings, no crash',
   runGate([path.join(dir, 'nope2.md')]).results[0].findings.length === 0);
-t('explain: version is 1.13.0', VERSION === '1.13.0');
+t('explain: version is 1.14.0', VERSION === '1.14.0');
 
 
 // --- v1.9 JUnit XML for non-GitHub CI ---
@@ -1610,7 +1610,7 @@ t('junit: CLI verify + update-baseline modes write reports',
 
 
 // --- v1.10 GitLab Code Quality (CodeClimate) report ---
-t('codequality: version is 1.13.0', VERSION === '1.13.0');
+t('codequality: version is 1.14.0', VERSION === '1.14.0');
 t('codequality: per-dimension issues, severity/category/path/fingerprint shape',
   (() => { const issues = gateCodeQuality(runGate([evil]), 'gate', dir);
     return issues.length >= 1 && issues.every(i =>
@@ -2008,7 +2008,7 @@ t('explain-json: explainReport unit + action.yml input both branches',
 
 
 // --- v1.13 attestation freshness gate ---
-t('freshness: version is 1.13.0', VERSION === '1.13.0');
+t('freshness: version is 1.14.0', VERSION === '1.14.0');
 t('freshness: fresh attestation passes with freshness block, ungated has none',
   (() => { const prev = process.cwd(); process.chdir(dir);
     const att = runGate(['good.md']).attestation;
@@ -2143,9 +2143,100 @@ t('freshness: action.yml input, env, verify branch, gate-mode guard',
     return yml.includes('max-age-days:') &&
       yml.includes('WP_MAX_AGE_DAYS: ${{ inputs.max-age-days }}') &&
       yml.includes('--max-age-days "$WP_MAX_AGE_DAYS"') &&
-      yml.includes('max-age-days only applies with verify') &&
+      yml.includes('max-age-days only applies with verify or baseline') &&
       !/description:.*\$\{\{/.test(yml); })());
 
+
+// --- v1.14 baseline freshness gate ---
+t('baseline-freshness: stale baseline is a ratchet regression, ungated passes with old shape',
+  (() => { const prev = process.cwd(); process.chdir(dir);
+    const base = runGate(['good.md']).attestation;
+    base.generated_at = new Date(Date.now() - 90 * 86400000).toISOString();
+    base.digest = attestationDigest(base);
+    const gated = runGate(['good.md'], { baseline: base, maxAgeDays: 30 });
+    const ungated = runGate(['good.md'], { baseline: base });
+    process.chdir(prev);
+    return gated.exitCode === 1 && gated.attestation.ratchet.verdict === 'fail' &&
+      gated.attestation.ratchet.baseline_freshness.fresh === false &&
+      gated.attestation.ratchet.baseline_freshness.age_days > 89.9 &&
+      gated.attestation.ratchet.regressions.some(r => r.includes('baseline is stale') && r.includes('--update-baseline')) &&
+      ungated.exitCode === 0 && !('baseline_freshness' in ungated.attestation.ratchet); })());
+t('baseline-freshness: exactly at limit passes, 1ms over fails (injected now)',
+  (() => { const prev = process.cwd(); process.chdir(dir);
+    const base = runGate(['good.md']).attestation;
+    const gen = parseGeneratedAt(base.generated_at);
+    const atLimit = runGate(['good.md'], { baseline: base, maxAgeDays: 30, now: gen + 30 * 86400000 });
+    const over = runGate(['good.md'], { baseline: base, maxAgeDays: 30, now: gen + 30 * 86400000 + 1 });
+    process.chdir(prev);
+    return atLimit.exitCode === 0 && atLimit.attestation.ratchet.baseline_freshness.fresh === true &&
+      over.exitCode === 1; })());
+t('baseline-freshness: missing/future generated_at and invalid limit fail closed',
+  (() => { const prev = process.cwd(); process.chdir(dir);
+    const base = runGate(['good.md']).attestation;
+    const missing = JSON.parse(JSON.stringify(base)); delete missing.generated_at;
+    missing.digest = attestationDigest(missing);
+    const rMissing = runGate(['good.md'], { baseline: missing, maxAgeDays: 30 });
+    const gen = parseGeneratedAt(base.generated_at);
+    const rFuture = runGate(['good.md'], { baseline: base, maxAgeDays: 30, now: gen - 3600000 });
+    const rBadLimit = runGate(['good.md'], { baseline: base, maxAgeDays: 0 });
+    process.chdir(prev);
+    return rMissing.exitCode === 1 &&
+      rMissing.attestation.ratchet.regressions.some(r => r.includes('baseline freshness unprovable')) &&
+      rFuture.exitCode === 1 &&
+      rFuture.attestation.ratchet.regressions.some(r => r.includes('baseline generated_at') && r.includes('in the future')) &&
+      rBadLimit.exitCode === 1 &&
+      rBadLimit.attestation.ratchet.baseline_freshness.fresh === false; })());
+t('baseline-freshness: zero-gated compare still binds (changed-from empty path)',
+  (() => { const prev = process.cwd(); process.chdir(dir);
+    const base = runGate(['good.md']).attestation;
+    base.generated_at = new Date(Date.now() - 90 * 86400000).toISOString();
+    base.digest = attestationDigest(base);
+    const stale = compareBaseline([], base, { minScore: 60, maxInjection: 29, maxAgeDays: 30 });
+    const ungated = compareBaseline([], base, { minScore: 60, maxInjection: 29 });
+    process.chdir(prev);
+    return stale.verdict === 'fail' && stale.baseline_freshness.fresh === false &&
+      ungated.verdict === 'pass' && !('baseline_freshness' in ungated); })());
+t('baseline-freshness: parseArgs allows baseline, rejects update-baseline and plain gate',
+  parseArgs(['--baseline', 'b.json', '--max-age-days', '90', 'x.md']).maxAgeDays === 90 &&
+  parseArgs(['--baseline', 'b.json', '--max-age-days=0.5', 'x.md']).maxAgeDays === 0.5 &&
+  !!parseArgs(['--update-baseline', 'b.json', '--max-age-days', '90', 'x.md']).error &&
+  !!parseArgs(['--max-age-days', '90', 'x.md']).error &&
+  parseArgs(['--verify', 'a.json', '--max-age-days', '30']).maxAgeDays === 30);
+t('baseline-freshness: CLI stale exit 1 + JSON block, fresh exit 0, edited date rejected exit 2',
+  (() => { const prev = process.cwd(); process.chdir(dir);
+    const base = runGate(['good.md']).attestation;
+    const stale = JSON.parse(JSON.stringify(base));
+    stale.generated_at = new Date(Date.now() - 90 * 86400000).toISOString();
+    stale.digest = attestationDigest(stale);
+    fs.writeFileSync('stale-base.json', JSON.stringify(stale));
+    const rStale = captureMain(['--baseline', 'stale-base.json', '--max-age-days', '30', '--json', 'good.md']);
+    const jStale = JSON.parse(rStale.out);
+    fs.writeFileSync('fresh-base.json', JSON.stringify(base));
+    const codeFresh = captureMain(['--baseline', 'fresh-base.json', '--max-age-days', '30', 'good.md']).code;
+    const edited = JSON.parse(JSON.stringify(stale));
+    edited.generated_at = new Date().toISOString(); // laundering attempt, digest now stale
+    fs.writeFileSync('edited-base.json', JSON.stringify(edited));
+    const codeEdited = captureMain(['--baseline', 'edited-base.json', '--max-age-days', '30', 'good.md']).code;
+    process.chdir(prev);
+    return rStale.code === 1 && jStale.ratchet.baseline_freshness.fresh === false &&
+      jStale.ratchet.regressions.some(r => r.includes('baseline is stale')) &&
+      codeFresh === 0 && codeEdited === 2; })());
+t('baseline-freshness: ratchet block is digest-covered (tampering fresh=true breaks verify)',
+  (() => { const prev = process.cwd(); process.chdir(dir);
+    const base = runGate(['good.md']).attestation;
+    base.generated_at = new Date(Date.now() - 90 * 86400000).toISOString();
+    base.digest = attestationDigest(base);
+    const att = runGate(['good.md'], { baseline: base, maxAgeDays: 30 }).attestation;
+    const tampered = JSON.parse(JSON.stringify(att));
+    tampered.ratchet.baseline_freshness.fresh = true;
+    const r = verifyAttestation(tampered);
+    process.chdir(prev);
+    return !r.ok && r.problems.some(p => p.includes('digest mismatch')); })());
+t('baseline-freshness: action.yml passes max-age-days in gate branch too',
+  (() => { const yml = fs.readFileSync(path.join(__dirname, 'action.yml'), 'utf8');
+    return (yml.match(/--max-age-days "\$WP_MAX_AGE_DAYS"/g) || []).length >= 2 &&
+      yml.includes('max-age-days only applies with verify or baseline') &&
+      !/description:.*\$\{\{/.test(yml); })());
 
 console.log(pass + '/' + (pass + fail) + ' passed');
 process.exit(fail ? 1 : 0);

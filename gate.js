@@ -16,7 +16,7 @@ try {
 }
 const { lintSystemPrompt, scanInjection, redact } = checks;
 
-const VERSION = '1.13.0';
+const VERSION = '1.14.0';
 const MAX_BYTES = 1024 * 1024;
 const DEFAULT_MIN_SCORE = 60;
 const DEFAULT_MAX_INJECTION = 29;
@@ -772,7 +772,16 @@ function compareBaseline(results, baseline, opts) {
     .filter(function (f) { return !currentKeys.has(baselineKey(f.path)); })
     .map(function (f) { return f.path; });
 
-  return {
+  // Baseline freshness (v1.14): --max-age-days with --baseline bounds how
+  // long grandfathered failures may ride an old baseline. A stale,
+  // future-dated, or unprovable baseline generated_at is a regression, so
+  // the ratchet fails (exit 1) even when no prompt regressed — including
+  // zero-gated --changed-from runs, which reach here with no results.
+  // Ungated runs keep the exact pre-1.14 ratchet shape.
+  const baselineFreshness = checkFreshness(baseline, opts, 'baseline');
+  if (baselineFreshness) regressions.push.apply(regressions, baselineFreshness.problems);
+
+  const ratchet = {
     verdict: regressions.length === 0 ? 'pass' : 'fail',
     baseline_digest: baseline.digest || null,
     regressions: regressions,
@@ -781,6 +790,8 @@ function compareBaseline(results, baseline, opts) {
     new_files: newFiles,
     removed_files: removedFiles,
   };
+  if (baselineFreshness) ratchet.baseline_freshness = baselineFreshness.freshness;
+  return ratchet;
 }
 
 // Changed-files attestation exception: an empty files list verifies only when
@@ -800,15 +811,18 @@ function changedFromEmptyOk(attestation) {
 }
 
 
-// --- attestation freshness gate (v1.13) ---
+// --- attestation freshness gate (v1.13; baseline subject v1.14) ---
 // --verify proves the files still match the attestation; it does not prove
 // anyone re-ran the gate lately. A committed attestation from a year ago
 // verifies forever while thresholds, checks, and the prompts' context rot
-// around it. --max-age-days N (verify only) binds verification to the
-// digest-covered generated_at: older than N days fails, exactly N passes,
-// and anything unprovable (missing/impossible/non-ISO timestamp, or a
-// future date beyond clock skew that would stay "fresh" indefinitely)
-// fails closed. Ungated verify keeps the pre-1.13 warning behavior.
+// around it. --max-age-days N binds verification to the digest-covered
+// generated_at: older than N days fails, exactly N passes, and anything
+// unprovable (missing/impossible/non-ISO timestamp, or a future date
+// beyond clock skew that would stay "fresh" indefinitely) fails closed.
+// Ungated verify keeps the pre-1.13 warning behavior. With --baseline
+// (v1.14) the same bound applies to the baseline's generated_at, so
+// grandfathered legacy failures cannot ride a stale baseline forever:
+// expiry is a ratchet regression forcing a deliberate re-baseline.
 const MAX_AGE_DAYS_LIMIT = 3650;
 const FRESHNESS_SKEW_MS = 5 * 60 * 1000;
 
@@ -854,7 +868,8 @@ function formatDays(days) {
 
 // Returns null when ungated; otherwise { freshness, problems } where
 // freshness is the machine-readable block carried in the verify result.
-function checkFreshness(attestation, options) {
+function checkFreshness(attestation, options, subject) {
+  subject = subject || 'attestation';
   if (options.maxAgeDays === undefined || options.maxAgeDays === null) return null;
   const problems = [];
   const generatedAt = attestation && typeof attestation.generated_at === 'string'
@@ -876,19 +891,21 @@ function checkFreshness(attestation, options) {
   const gen = parseGeneratedAt(generatedAt);
   if (gen === null) {
     // Never echo the raw value: it is untrusted and unbounded.
-    problems.push('attestation freshness unprovable: generated_at missing or ' +
+    problems.push(subject + ' freshness unprovable: generated_at missing or ' +
       'not a valid ISO 8601 timestamp; --max-age-days fails closed');
     return { freshness: freshness, problems: problems };
   }
   const ageMs = now - gen;
   freshness.age_days = Math.round((ageMs / 86400000) * 1000) / 1000;
   if (gen > now + FRESHNESS_SKEW_MS) {
-    problems.push('attestation generated_at ' + generatedAt + ' is in the future ' +
+    problems.push(subject + ' generated_at ' + generatedAt + ' is in the future ' +
       'beyond clock skew; --max-age-days fails closed');
   } else if (ageMs > options.maxAgeDays * 86400000) {
-    problems.push('attestation is stale: generated_at ' + generatedAt + ' is ' +
+    problems.push(subject + ' is stale: generated_at ' + generatedAt + ' is ' +
       formatDays(ageMs / 86400000) + ' day(s) old, over --max-age-days ' +
-      formatDays(options.maxAgeDays) + '; re-run the gate and commit a fresh attestation');
+      formatDays(options.maxAgeDays) + '; ' + (subject === 'baseline'
+        ? 'review the grandfathered failures and re-baseline deliberately with --update-baseline'
+        : 're-run the gate and commit a fresh attestation'));
   } else {
     freshness.fresh = true;
   }
@@ -2290,8 +2307,8 @@ function parseArgs(argv) {
   if (baselinePath && updateBaselinePath) return { error: '--baseline and --update-baseline cannot be combined' };
   if (updateBaselinePath && attestPath) return { error: '--update-baseline writes the attestation itself; drop --attest' };
   if (configPath && noConfig) return { error: '--config and --no-config cannot be combined' };
-  if (maxAgeDays !== null && !verifyPath) {
-    return { error: '--max-age-days only applies with --verify (a fresh gate run is fresh by construction)' };
+  if (maxAgeDays !== null && !verifyPath && !baselinePath) {
+    return { error: '--max-age-days only applies with --verify or --baseline (a fresh gate run is fresh by construction; --update-baseline records a fresh baseline)' };
   }
   if (configPath && verifyPath) {
     return { error: '--config cannot be combined with --verify (the attestation records the effective thresholds)' };
@@ -2576,7 +2593,7 @@ function expandGlobs(files, cwd, opts) {
   return { files: result };
 }
 
-const USAGE = 'usage: node gate.js [--config PATH|--no-config] [--min-score N] [--max-injection N] [--changed-from REF] [--attest PATH] [--baseline PATH] [--sarif PATH] [--junit PATH] [--codequality PATH] [--checkstyle PATH] [--json] [--explain] [--annotations|--no-annotations] [prompt-file|glob...]\n' +
+const USAGE = 'usage: node gate.js [--config PATH|--no-config] [--min-score N] [--max-injection N] [--changed-from REF] [--attest PATH] [--baseline PATH] [--max-age-days N] [--sarif PATH] [--junit PATH] [--codequality PATH] [--checkstyle PATH] [--json] [--explain] [--annotations|--no-annotations] [prompt-file|glob...]\n' +
   '       node gate.js --update-baseline <baseline.json> [--config PATH] [--min-score N] [--max-injection N] [--sarif PATH] [--junit PATH] [--codequality PATH] [--checkstyle PATH] [--json] [--explain] [prompt-file|glob...]\n' +
   '       node gate.js --verify <attestation.json> [--max-age-days N] [--sarif PATH] [--junit PATH] [--codequality PATH] [--checkstyle PATH] [--json] [--explain]\n' +
   'Policy config: ./wantprompt-gate.json is auto-discovered (disable with --no-config); it can set\n' +
@@ -2591,9 +2608,10 @@ const USAGE = 'usage: node gate.js [--config PATH|--no-config] [--min-score N] [
   'GitLab/Jenkins/Azure/CircleCI test reports; --codequality writes a GitLab Code Quality\n' +
   '(CodeClimate) JSON report for the merge-request widget; --checkstyle writes Checkstyle\n' +
   'XML for Jenkins Warnings NG / SonarQube (all file output, never stdout).\n' +
-  '--max-age-days N (verify only) fails when the attestation generated_at is over N days old\n' +
-  '(exactly N passes; missing/impossible/future timestamps fail closed), so a committed proof\n' +
-  'cannot verify forever without anyone re-running the gate.\n' +
+  '--max-age-days N (with --verify or --baseline) fails when the attestation/baseline\n' +
+  'generated_at is over N days old (exactly N passes; missing/impossible/future timestamps\n' +
+  'fail closed), so a committed proof cannot verify forever and grandfathered failures\n' +
+  'cannot ride a stale baseline without a deliberate re-baseline.\n' +
   '--explain prints findings for every file (passing files included); with --json it wraps the\n' +
   'output as {attestation, explain} (verify: explain inside the result) where explain carries the\n' +
   'structured findings + lines, marked attested:false — findings never enter the attestation/digest.';

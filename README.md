@@ -25,7 +25,7 @@ echo $?   # 0 verified, 1 mismatch/tampered, 2 unreadable attestation
 
 Attestation paths must resolve inside the working directory; absolute paths, `../` escapes, and symlinks pointing outside the repo are rejected, so a crafted attestation cannot make CI hash files outside the checkout. Pre-1.1 attestations (no digest/thresholds) still verify, with warnings.
 
-Add `--max-age-days N` to bound how old that proof may be (v1.13): verification then also fails when the digest-covered `generated_at` is over N days old, so a committed attestation cannot verify forever while nobody re-runs the gate. Exactly N days passes, fractional limits work (`0.5` = 12 hours), and a missing, impossible (e.g. Feb 30), non-ISO, or future-beyond-clock-skew timestamp fails closed instead of warning — editing `generated_at` to look fresh breaks the digest, so the only way back to green is a fresh gate run. `--json` carries a `freshness` block (`max_age_days`, `generated_at`, `age_days`, `fresh`); without the flag the result shape and warning behavior are unchanged. The flag is verify-only (a fresh gate run is fresh by construction); the Action exposes it as the optional `max-age-days` input, which errors if set without `verify`.
+Add `--max-age-days N` to bound how old that proof may be (v1.13): verification then also fails when the digest-covered `generated_at` is over N days old, so a committed attestation cannot verify forever while nobody re-runs the gate. Exactly N days passes, fractional limits work (`0.5` = 12 hours), and a missing, impossible (e.g. Feb 30), non-ISO, or future-beyond-clock-skew timestamp fails closed instead of warning — editing `generated_at` to look fresh breaks the digest, so the only way back to green is a fresh gate run. `--json` carries a `freshness` block (`max_age_days`, `generated_at`, `age_days`, `fresh`); without the flag the result shape and warning behavior are unchanged. The Action exposes it as the optional `max-age-days` input, which errors if set without `verify` or `baseline` (see the baseline ratchet below).
 
 ```bash
 node ci-gate/gate.js --verify attestation.json --max-age-days 30
@@ -51,6 +51,19 @@ The baseline must carry a valid attestation digest — a hand-edited baseline
 `--update-baseline` refuses to write if any file has a structural error.
 The attestation verdict stays absolute; the ratchet verdict is recorded
 separately (`attestation.ratchet`) and covered by the digest.
+
+Grandfathering is not meant to be permanent, so bound the baseline's age
+too (v1.14): `--baseline baseline.json --max-age-days 90` makes a baseline
+whose digest-covered `generated_at` is over 90 days old a ratchet
+regression (exit 1) even when no prompt regressed — including
+`--changed-from` runs that gate nothing. Exactly 90 days passes; a missing,
+impossible, non-ISO, or future-beyond-clock-skew timestamp fails closed.
+The ratchet block then carries `baseline_freshness`
+(`max_age_days`, `generated_at`, `age_days`, `fresh`), covered by the
+attestation digest like the rest of the ratchet; without the flag the
+ratchet shape is unchanged. The only way back to green is reviewing the
+grandfathered failures and re-baselining deliberately — editing
+`generated_at` breaks the baseline digest (exit 2).
 
 ## Gate only changed files (--changed-from)
 
